@@ -2475,21 +2475,34 @@ ARGLIST can also be t or a string of the form \"(FUN ARG1 ARG2 ...)\"."
     `(let ,(mapcar (lambda (g) (list g nil)) gs)
        ,@(cl-mapcar (lambda (b g) (list 'setq g (cl-flet--binding-value (cl-flet--walk (cdr b) alist)))) bindings gs)
        ,@(cl-flet--walk body alist))))
-;; cl-macrolet: local macros. Expand calls to them throughout BODY at expansion
-;; time (re-walking each expansion), then leave the rest for the normal pass.
-(defun cl-macrolet--walk (form expanders)
-  (cond
-   ((not (consp form)) form)
-   ((eq (car form) 'quote) form)
-   ((and (symbolp (car form)) (assq (car form) expanders))
-    (cl-macrolet--walk (apply (cdr (assq (car form) expanders)) (cdr form)) expanders))
-   (t (cons (cl-macrolet--walk (car form) expanders)
-            (cl-macrolet--walk (cdr form) expanders)))))
+;; cl-macs.el `cl-macrolet', verbatim: each local macro is pushed onto
+;; `macroexpand-all-environment' and BODY is expanded under it, so a call to it
+;; that another macro's expansion produces is expanded too.
+;; The following ought to have a better definition for use with newer
+;; byte compilers.
+;;;###autoload
 (defmacro cl-macrolet (bindings &rest body)
-  ;; eval each local-macro lambda into a real closure (apply needs a closure,
-  ;; not a raw lambda list), then expand calls to them in BODY.
-  (let ((expanders (mapcar (lambda (b) (cons (car b) (eval (cons 'lambda (cdr b)) t))) bindings)))
-    (cons 'progn (cl-macrolet--walk body expanders))))
+  "Make temporary macro definitions.
+This is like `cl-flet', but for macros instead of functions.
+
+\(fn ((NAME ARGLIST BODY...) ...) FORM...)"
+  (declare (indent 1)
+           (debug (&interpose (&rest (&define [&name symbolp "@cl-macrolet@"]
+                                              [&name [] gensym] ;Make it unique!
+                                              cl-macro-list
+                                              cl-declarations-or-string
+                                              def-body))
+                              cl--edebug-macrolet-interposer
+                              cl-declarations body)))
+  (if (cdr bindings)
+      `(cl-macrolet (,(car bindings)) (cl-macrolet ,(cdr bindings) ,@body))
+    (if (null bindings) (macroexp-progn body)
+      (let* ((name (caar bindings))
+	     (res (cl--transform-lambda (cdar bindings) name)))
+	(macroexpand-all (macroexp-progn body)
+			 (cons (cons name
+                                     (eval `(function (lambda ,@res)) t))
+			       macroexpand-all-environment))))))
 ;; cl-symbol-macrolet: substitute each NAME with its EXPANSION in value position
 ;; throughout BODY; `(setq NAME v)` becomes `(setf EXPANSION v)`. (No shadowing
 ;; handling — don't rebind a symbol-macro name with let inside the body.)

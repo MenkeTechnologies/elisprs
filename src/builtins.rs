@@ -5918,6 +5918,7 @@ fn type_of(h: &mut ElispHost, a: &[Value]) -> R {
             Some(Obj::Window(_)) => "window",
             Some(Obj::Frame(_)) => "frame",
             Some(Obj::WindowConfig(_)) => "window-configuration",
+            Some(Obj::Finalizer(_)) => "finalizer",
             // Emacs answers `integer` for a bignum too — fixnum and bignum are one
             // type, split only by `fixnump`/`bignump`.
             Some(Obj::Bignum(_)) => "integer",
@@ -6057,6 +6058,15 @@ fn oclosure_copy_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let args: Vec<Value> = a[2..].to_vec();
     h.oclosure_copy(&a[0], &args)
         .ok_or_else(|| "oclosure--copy: not an OClosure".to_string())
+}
+
+/// alloc.c `Fmake_finalizer`: `CHECK_TYPE (FUNCTIONP (function), Qfunctionp,
+/// function)`, then a fresh finalizer object holding FUNCTION.
+fn make_finalizer(h: &mut ElispHost, a: &[Value]) -> R {
+    if is_nil(&functionp(h, a)?) {
+        return Err(h.signal_wrong_type("functionp", &a[0]));
+    }
+    Ok(h.alloc(Obj::Finalizer(a[0].clone())))
 }
 
 /// `(functionp OBJECT)` — non-nil if OBJECT can be called as a function (a subr,
@@ -12826,6 +12836,7 @@ pub fn install(h: &mut ElispHost) {
     s("sxhash-eql", 1, Some(1), sxhash_eql_fn);
     s("cl-struct-p", 1, Some(1), recordp);
     s("functionp", 1, Some(1), functionp);
+    s("make-finalizer", 1, Some(1), make_finalizer);
     s("char-or-string-p", 1, Some(1), char_or_string_p);
     s("char-equal", 2, Some(2), char_equal);
     s("char-width", 1, Some(1), char_width_fn);

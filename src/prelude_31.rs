@@ -93,8 +93,8 @@ pub const AUTOLOADS: &str = r#"
 pub const FACES_31: &str = include_str!("lisp/faces-31.el");
 
 /// Definitions from subr.el, files.el, minibuffer.el, font-core.el, startup.el,
-/// syntax.el and easy-mmode.el that the three Lisp-mode libraries below need
-/// while they load, verbatim.
+/// syntax.el, easy-mmode.el and font-lock.el that the three Lisp-mode libraries
+/// below need while they load or run, verbatim.
 pub const LISP_MODES_DEPS_31: &str = include_str!("lisp/lisp-modes-deps-31.el");
 
 /// emacs-lisp/easymenu.el, verbatim (preloaded by loadup.el).

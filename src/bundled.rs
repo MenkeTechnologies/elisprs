@@ -29,6 +29,11 @@ pub const LIBRARIES: &[Library] = &[
         source: include_str!("lisp/char-fold-data.el"),
     },
     Library {
+        name: "generator",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/generator.el"),
+    },
+    Library {
         name: "iso8601",
         dir: "calendar",
         source: include_str!("lisp/iso8601.el"),

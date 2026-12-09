@@ -432,6 +432,11 @@ pub enum Obj {
     Window(usize),
     Frame(usize),
     WindowConfig(usize),
+    /// A finalizer (`make-finalizer`): holds FUNCTION, which alloc.c calls once
+    /// the finalizer becomes unreachable during garbage collection. elisprs has
+    /// no collector, so the function is held and never called, as in an Emacs
+    /// session that never collects the object. Runtime-only.
+    Finalizer(Value),
     /// A first-class obarray (`obarray-make`): a private namespace of interned
     /// symbols. Each name maps to a distinct symbol arena id created via
     /// [`ElispHost::make_symbol`], so a private obarray's symbols never collide
@@ -3712,6 +3717,7 @@ impl ElispHost {
                 | Obj::Window(_)
                 | Obj::Frame(_)
                 | Obj::WindowConfig(_)
+                | Obj::Finalizer(_)
                 | Obj::Obarray(_) => SerObj::Symbol {
                     name: "--unexpected-runtime-obj--".to_string(),
                     value: None,
@@ -3955,6 +3961,7 @@ impl ElispHost {
             | Obj::Window(_)
             | Obj::Frame(_)
             | Obj::WindowConfig(_)
+            | Obj::Finalizer(_)
             | Obj::Obarray(_) => SerObj::Symbol {
                 name: "--unexpected-runtime-obj--".to_string(),
                 value: None,
@@ -5080,6 +5087,7 @@ impl ElispHost {
                 Some(Obj::Window(w)) => crate::window::print_window(self, *w),
                 Some(Obj::Frame(f)) => crate::window::print_frame(self, *f),
                 Some(Obj::WindowConfig(_)) => "#<window-configuration>".to_string(),
+                Some(Obj::Finalizer(_)) => "#<finalizer>".to_string(),
                 Some(Obj::Overlay(o)) => {
                     let od = o.borrow();
                     match od
