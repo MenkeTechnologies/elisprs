@@ -873,7 +873,47 @@ fn compile_defvar(
     Ok(())
 }
 
-fn parse_binding(h: &ElispHost, bd: &Value) -> Result<(Value, Value), String> {
+/// The `(signal SYMBOL 'DATA)` form `Flet` raises for a malformed binding
+/// BD, or None when BD is a symbol or a well-formed `(VAR [VALUE])`.
+fn malformed_binding_signal(h: &mut ElispHost, bd: &Value) -> Option<Value> {
+    if matches!(h.obj(bd), Some(Obj::Symbol(_))) || h.constant_symbol_name(bd).is_some() {
+        return None;
+    }
+    let (error, data) = match h.obj(bd) {
+        Some(Obj::Cons(_, rest)) => {
+            let rest = rest.clone();
+            match h.obj(&rest) {
+                Some(Obj::Cons(_, more)) if host::el_nil(more) => return None,
+                Some(Obj::Cons(..)) => {
+                    let msg = h.new_string("`let' bindings can have only one value-form");
+                    // `signal_error`: a proper-list ARG is spliced, any other nested.
+                    let tail = match h.list_vec(bd) {
+                        Some(items) => h.list_from(items),
+                        None => h.list_from(vec![bd.clone()]),
+                    };
+                    ("error", h.cons(msg, tail))
+                }
+                _ if host::el_nil(&rest) => return None,
+                _ => {
+                    let p = h.intern("listp");
+                    ("wrong-type-argument", h.list_from(vec![p, rest]))
+                }
+            }
+        }
+        _ => {
+            let p = h.intern("listp");
+            ("wrong-type-argument", h.list_from(vec![p, bd.clone()]))
+        }
+    };
+    let signal = h.intern("signal");
+    let quote = h.intern("quote");
+    let error = h.intern(error);
+    let quoted_error = h.list_from(vec![quote.clone(), error]);
+    let quoted_data = h.list_from(vec![quote, data]);
+    Some(h.list_from(vec![signal, quoted_error, quoted_data]))
+}
+
+fn parse_binding(h: &mut ElispHost, bd: &Value) -> Result<(Value, Value), String> {
     // A constant in binding position is accepted here and rejected by the
     // runtime binder. Emacs evaluates every init before it attempts the first
     // write — `(let ((a (setq x 1)) (nil 2)) …)` sets x and *then* signals
@@ -884,6 +924,15 @@ fn parse_binding(h: &ElispHost, bd: &Value) -> Result<(Value, Value), String> {
     }
     if matches!(h.obj(bd), Some(Obj::Symbol(_))) {
         return Ok((bd.clone(), Value::Undef));
+    }
+    // eval.c `Flet`/`FletX` read a binding as `Fcdr (Fcdr (elt))` before
+    // evaluating its value form, so a malformed one signals at runtime, in
+    // binding order, after the earlier inits have run: a non-list where a cdr
+    // is taken is `(wrong-type-argument listp X)`, and a second value form is
+    // `signal_error ("`let' bindings can have only one value-form", elt)`. The
+    // binding's init is compiled as that signal.
+    if let Some(signal) = malformed_binding_signal(h, bd) {
+        return Ok((Value::Undef, signal));
     }
     let parts = h.list_vec(bd).ok_or("let: malformed binding")?;
     let sym = parts.first().cloned().ok_or("let: empty binding")?;
