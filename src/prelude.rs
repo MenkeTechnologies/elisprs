@@ -279,7 +279,9 @@ pub const PRELUDE: &str = r#"
 (defun seq-some (pred l) (setq l (append l nil)) (let ((r nil)) (while (and l (not r)) (setq r (funcall pred (car l))) (setq l (cdr l))) r))
 (defun seq-every-p (pred l) (setq l (append l nil)) (let ((r t)) (while (and l r) (setq r (funcall pred (car l))) (setq l (cdr l))) r))
 (defun seq-count (pred l) (setq l (append l nil)) (let ((n 0)) (while l (if (funcall pred (car l)) (setq n (1+ n))) (setq l (cdr l))) n))
-(defun seq-empty-p (l) (= 0 (length l)))
+;; seq.el: the generic is `(= 0 (seq-length SEQ))', but its list method is
+;; `(null LIST)', so an improper list is non-empty rather than an error.
+(defun seq-empty-p (l) (if (listp l) (null l) (= 0 (length l))))
 (defun seq-length (l) (length l))
 ;; seq.el: `seq-copy' is `copy-sequence' and `seq-random-elt' indexes a random
 ;; position, refusing an empty sequence with seq.el's own message.
@@ -865,6 +867,32 @@ interpreter; expands to nil."
 (defun compiled-function-p (object)
   "Return non-nil if OBJECT is a function that is compiled."
   (or (and (subrp object) t) (elisprs--prelude-closure-p object)))
+;; data.c `Fnative_comp_function_p`: this build has no native compiler
+;; (`native-comp-available-p` is nil in the reference batch Emacs too), so no
+;; object is a natively compiled function.
+(defun native-comp-function-p (object)
+  "Return t if the object is native compiled Lisp function, nil otherwise."
+  (ignore object)
+  nil)
+(defun subr-native-elisp-p (object)
+  "Return t if the object is native compiled Lisp function, nil otherwise."
+  (native-comp-function-p object))
+(defun native-comp-available-p ()
+  "Return non-nil if native compilation support is built-in."
+  nil)
+;; subr.el: a C primitive is a subr that is not natively compiled; a primitive
+;; *function* also excludes the special forms, whose arity is `unevalled'.
+(defun subr-primitive-p (object)
+  "Return t if OBJECT is a built-in primitive written in C.
+Such objects can be functions or special forms."
+  (and (subrp object)
+       (not (native-comp-function-p object))))
+(defun primitive-function-p (object)
+  "Return t if OBJECT is a built-in primitive function.
+This excludes special forms, since they are not functions."
+  (and (subrp object)
+       (not (or (native-comp-function-p object)
+                (eq (cdr (subr-arity object)) 'unevalled)))))
 ;; Bound by `macroexpand-all' while it walks a form; libraries (e.g. rx) read it
 ;; to thread local macro environments.  Defaults to nil outside expansion.
 (defvar macroexpand-all-environment nil)

@@ -5468,13 +5468,13 @@ fn atan_fn(h: &mut ElispHost, a: &[Value]) -> R {
     Ok(Value::Float(match a.get(1) {
         // X takes the same `CHECK_NUMBER` as Y (floatfns.c `Fatan`), so it reports
         // `numberp` — `as_num` reports `number-or-marker-p`, which is the
-        // predicate the arithmetic ops use, not this one.
-        Some(x) => {
-            let xv = as_number_p(h, x, false)
-                .map_err(|_| format!("wrong-type-argument: numberp {}", h.print(x, true)))?;
+        // predicate the arithmetic ops use, not this one. `if (NILP (x))' takes
+        // the one-argument branch, so an explicit nil X is the same as none.
+        Some(x) if !is_nil(x) => {
+            let xv = as_number_p(h, x, false).map_err(|_| h.signal_wrong_type("numberp", x))?;
             y.atan2(xv.to_f64())
         }
-        None => y.atan(),
+        _ => y.atan(),
     }))
 }
 /// `ldexp(x, n)` = `x * 2^n`, computed like C's `scalbn` (musl) so subnormal
@@ -8664,6 +8664,25 @@ fn func_arity(h: &mut ElispHost, a: &[Value]) -> R {
     };
     Ok(h.cons(Value::Int(min), maxv))
 }
+/// data.c `Fsubr_arity`: `CHECK_SUBR`, then `(MIN . MAX)`, MAX being `many` for
+/// a `&rest` primitive and `unevalled` for a special form. Unlike `func-arity`
+/// it takes the subr object itself and refuses anything else, a symbol
+/// included: `(subr-arity (quote car))` is `(wrong-type-argument subrp car)`.
+fn subr_arity(h: &mut ElispHost, a: &[Value]) -> R {
+    let (name, min, max) = match h.obj(&a[0]) {
+        Some(Obj::Subr { name, min, max, .. }) => (name.clone(), *min as i64, *max),
+        _ => return Err(h.signal_wrong_type("subrp", &a[0])),
+    };
+    if let Some((_, sf_min)) = SPECIAL_FORMS.iter().find(|(sf, _)| *sf == name) {
+        let unevalled = h.intern("unevalled");
+        return Ok(h.cons(Value::Int(*sf_min), unevalled));
+    }
+    let maxv = match max {
+        Some(m) => Value::Int(m as i64),
+        None => h.intern("many"),
+    };
+    Ok(h.cons(Value::Int(min), maxv))
+}
 /// sysdep.c `emacs_get_current_dir_name`: `$PWD` when it is absolute and names
 /// the same file as `.` (same device and inode), else `getcwd`. So a shell
 /// that entered a directory through a symlink keeps that spelling —
@@ -9346,7 +9365,22 @@ fn buffer_live_p(h: &mut ElispHost, a: &[Value]) -> R {
         if h.buffers.get(*idx).is_some_and(|b| b.name.is_some()));
     Ok(nil_or(ok))
 }
+/// buffer.c `Fkill_buffer`: a non-nil argument goes through `Fget_buffer`, so
+/// an unknown name is `nsberror` and anything that is neither a buffer nor a
+/// string fails its `CHECK_STRING`. A buffer already killed answers nil.
 fn kill_buffer(h: &mut ElispHost, a: &[Value]) -> R {
+    if let Some(v) = a.first().filter(|v| !is_nil(v)) {
+        if matches!(h.obj(v), Some(Obj::Buffer(_))) {
+            return Ok(h.kill_buffer(Some(v)));
+        }
+        if h.resolve_buffer(v).is_none() {
+            return Err(if h.is_string(v) {
+                h.nsberror(v)
+            } else {
+                h.signal_wrong_type("stringp", v)
+            });
+        }
+    }
     Ok(h.kill_buffer(a.first()))
 }
 /// process.c `get-buffer-process`: elisprs runs no asynchronous processes,
@@ -12346,7 +12380,7 @@ pub fn install(h: &mut ElispHost) {
     s("recent-auto-save-p", 0, Some(0), recent_auto_save_p);
     s("special-variable-p", 1, Some(1), special_variable_p);
     s("func-arity", 1, Some(1), func_arity);
-    s("subr-arity", 1, Some(1), func_arity);
+    s("subr-arity", 1, Some(1), subr_arity);
     s("subr-name", 1, Some(1), subr_name);
     s("--current-directory--", 0, Some(0), current_directory);
     s(
