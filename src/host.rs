@@ -3017,12 +3017,7 @@ impl ElispHost {
         let id = match self.sym_handle(sym) {
             Some(id) => id,
             // `CHECK_SYMBOL`, which names the offender.
-            None => {
-                return Err(format!(
-                    "wrong-type-argument: symbolp {}",
-                    self.print(sym, true)
-                ))
-            }
+            None => return Err(self.signal_wrong_type("symbolp", sym)),
         };
         // A nil definition IS the empty cell: data.c `Ffboundp` is
         // `!NILP (XSYMBOL (symbol)->u.s.function)`, so `(fset 'f nil)` and
@@ -6970,20 +6965,14 @@ impl ElispHost {
                 // `CHECK_LIST_END`: an improper list names its TAIL here, not the
                 // whole list — `(mapconcat #'identity (cons "a" 9))` is
                 // `(wrong-type-argument listp 9)`.
-                return Err(format!(
-                    "wrong-type-argument: listp {}",
-                    self.print(&w.tail, true)
-                ));
+                return Err(self.signal_wrong_type("listp", &w.tail));
             }
             return Ok(out);
         }
         if let Some(items) = self.seq_vec(v) {
             return Ok(items);
         }
-        Err(format!(
-            "wrong-type-argument: sequencep {}",
-            self.print(v, true)
-        ))
+        Err(self.signal_wrong_type("sequencep", v))
     }
 
     /// The function a designator names: a symbol resolves through its function
@@ -7854,7 +7843,7 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                         while let Some(Obj::Cons(_, cdr)) = h.obj(&t) {
                             t = cdr.clone();
                         }
-                        format!("wrong-type-argument: listp {}", h.print(&t, true))
+                        h.signal_wrong_type("listp", &t)
                     })
                 })?;
                 let mut a: Vec<Value> = if args.len() >= 2 {
@@ -8127,10 +8116,7 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                             Ok(Some((t, n)))
                         }
                         Some(_) => Ok(None),
-                        None => Err(format!(
-                            "wrong-type-argument: symbolp {}",
-                            h.print(&t, true)
-                        )),
+                        None => Err(h.signal_wrong_type("symbolp", &t)),
                     }
                 })?;
                 let user = match named {
@@ -10217,21 +10203,11 @@ pub(crate) fn numeric_hook(op: NumOp, a: &Value, b: &Value) -> Result<Value, Str
             }
         };
         let unary = matches!(op, NumOp::Neg);
-        let an = coerce(h, a).ok_or_else(|| {
-            format!(
-                "wrong-type-argument: number-or-marker-p {}",
-                h.print(a, true)
-            )
-        })?;
+        let an = coerce(h, a).ok_or_else(|| h.signal_wrong_type("number-or-marker-p", a))?;
         let bn = if unary {
             Num::Int(BigInt::from(0))
         } else {
-            coerce(h, b).ok_or_else(|| {
-                format!(
-                    "wrong-type-argument: number-or-marker-p {}",
-                    h.print(b, true)
-                )
-            })?
+            coerce(h, b).ok_or_else(|| h.signal_wrong_type("number-or-marker-p", b))?
         };
         h.apply_num_op(op, an, bn)
     })

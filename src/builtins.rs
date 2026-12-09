@@ -614,20 +614,14 @@ fn car(h: &mut ElispHost, a: &[Value]) -> R {
     match h.obj(&a[0]) {
         Some(Obj::Cons(x, _)) => Ok(x.clone()),
         _ if is_nil(&a[0]) => Ok(Value::Undef),
-        _ => Err(format!(
-            "wrong-type-argument: listp {}",
-            h.print(&a[0], true)
-        )),
+        _ => Err(h.signal_wrong_type("listp", &a[0])),
     }
 }
 fn cdr(h: &mut ElispHost, a: &[Value]) -> R {
     match h.obj(&a[0]) {
         Some(Obj::Cons(_, y)) => Ok(y.clone()),
         _ if is_nil(&a[0]) => Ok(Value::Undef),
-        _ => Err(format!(
-            "wrong-type-argument: listp {}",
-            h.print(&a[0], true)
-        )),
+        _ => Err(h.signal_wrong_type("listp", &a[0])),
     }
 }
 fn setcar(h: &mut ElispHost, a: &[Value]) -> R {
@@ -637,10 +631,7 @@ fn setcar(h: &mut ElispHost, a: &[Value]) -> R {
             return Ok(a[1].clone());
         }
     }
-    Err(format!(
-        "wrong-type-argument: consp {}",
-        h.print(&a[0], true)
-    ))
+    Err(h.signal_wrong_type("consp", &a[0]))
 }
 fn setcdr(h: &mut ElispHost, a: &[Value]) -> R {
     if let Value::Obj(id) = &a[0] {
@@ -649,10 +640,7 @@ fn setcdr(h: &mut ElispHost, a: &[Value]) -> R {
             return Ok(a[1].clone());
         }
     }
-    Err(format!(
-        "wrong-type-argument: consp {}",
-        h.print(&a[0], true)
-    ))
+    Err(h.signal_wrong_type("consp", &a[0]))
 }
 fn list_fn(h: &mut ElispHost, a: &[Value]) -> R {
     Ok(h.list_from(a.to_vec()))
@@ -703,7 +691,7 @@ fn reverse_fn(h: &mut ElispHost, a: &[Value]) -> R {
     }
     let mut v = h
         .list_vec(&a[0])
-        .ok_or_else(|| format!("wrong-type-argument: sequencep {}", h.print(&a[0], true)))?;
+        .ok_or_else(|| h.signal_wrong_type("sequencep", &a[0]))?;
     v.reverse();
     Ok(h.list_from(v))
 }
@@ -802,10 +790,7 @@ fn char_titlecase(h: &mut ElispHost, a: &[Value]) -> R {
             // A code point with no scalar value (a surrogate) has no case.
             None => Ok(h.new_string(String::new())),
         },
-        v => Err(format!(
-            "wrong-type-argument: characterp {}",
-            h.print(v, true)
-        )),
+        v => Err(h.signal_wrong_type("characterp", v)),
     }
 }
 
@@ -912,10 +897,9 @@ fn length_fn(h: &mut ElispHost, a: &[Value]) -> R {
     match &a[0] {
         // A symbol, a number, t … are not sequences: Emacs signals rather than
         // answering 0. (`safe-length` is the one that answers 0.)
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) => Err(format!(
-            "wrong-type-argument: sequencep {}",
-            h.print(&a[0], true)
-        )),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
+            Err(h.signal_wrong_type("sequencep", &a[0]))
+        }
         Value::Obj(_) => match h.obj(&a[0]) {
             Some(Obj::Vector(items)) | Some(Obj::Record(items)) => {
                 Ok(Value::Int(items.len() as i64))
@@ -958,10 +942,7 @@ fn length_fn(h: &mut ElispHost, a: &[Value]) -> R {
             Some(Obj::CharTable(_)) => Ok(Value::Int(MAX_CHAR + 1)),
             _ => Err(h.signal_wrong_type("sequencep", &a[0])),
         },
-        _ => Err(format!(
-            "wrong-type-argument: sequencep {}",
-            h.print(&a[0], true)
-        )),
+        _ => Err(h.signal_wrong_type("sequencep", &a[0])),
     }
 }
 /// fns.c `CHECK_LIST_END (x, y)`: `CHECK_TYPE (NILP (x), Qlistp, y)` — a nil tail
@@ -1003,10 +984,7 @@ fn nthcdr_fn(h: &mut ElispHost, a: &[Value]) -> R {
     // is `(wrong-type-argument integerp 1.5)` even though 1.5 has no fraction bits
     // to spare.
     if !h.is_integer(&a[0]) {
-        return Err(format!(
-            "wrong-type-argument: integerp {}",
-            h.print(&a[0], true)
-        ));
+        return Err(h.signal_wrong_type("integerp", &a[0]));
     }
     // "A huge but in-range EMACS_INT that can be substituted for a positive
     // bignum while counting down."
@@ -1330,10 +1308,7 @@ fn nth_fn(h: &mut ElispHost, a: &[Value]) -> R {
     match h.obj(&cur) {
         Some(Obj::Cons(car, _)) => Ok(car.clone()),
         _ if is_nil(&cur) => Ok(Value::Undef),
-        _ => Err(format!(
-            "wrong-type-argument: listp {}",
-            h.print(&cur, true)
-        )),
+        _ => Err(h.signal_wrong_type("listp", &cur)),
     }
 }
 
@@ -1483,12 +1458,7 @@ fn record_fn(h: &mut ElispHost, a: &[Value]) -> R {
 fn make_record(h: &mut ElispHost, a: &[Value]) -> R {
     let slots = match &a[1] {
         Value::Int(n) if *n >= 0 => *n as usize,
-        _ => {
-            return Err(format!(
-                "wrong-type-argument: wholenump {}",
-                h.print(&a[1], true)
-            ))
-        }
+        _ => return Err(h.signal_wrong_type("wholenump", &a[1])),
     };
     let total = slots + 1;
     if total > 4095 {
@@ -1690,10 +1660,7 @@ fn elt_fn(h: &mut ElispHost, a: &[Value]) -> R {
             | Some(Obj::BoolVector(_))
             | Some(Obj::CharTable(_))
     ) {
-        return Err(format!(
-            "wrong-type-argument: sequencep {}",
-            h.print(&a[0], true)
-        ));
+        return Err(h.signal_wrong_type("sequencep", &a[0]));
     }
     aref(h, a)
 }
@@ -1707,7 +1674,7 @@ fn aref(h: &mut ElispHost, a: &[Value]) -> R {
     }
     let idx = match &a[1] {
         Value::Int(n) => *n,
-        v => return Err(format!("wrong-type-argument: fixnump {}", h.print(v, true))),
+        v => return Err(h.signal_wrong_type("fixnump", v)),
     };
     // Faref dispatches on the ARRAY's type before any bounds check, so a
     // non-array names itself even with a negative index: (aref 97 -7) =>
@@ -1733,10 +1700,7 @@ fn aref(h: &mut ElispHost, a: &[Value]) -> R {
                 .and_then(|i| s.chars().nth(i))
                 .map(|c| Value::Int(c as i64))
                 .ok_or_else(|| oor(h)),
-            None => Err(format!(
-                "wrong-type-argument: arrayp {}",
-                h.print(&a[0], true)
-            )),
+            None => Err(h.signal_wrong_type("arrayp", &a[0])),
         },
     }
 }
@@ -1812,10 +1776,7 @@ fn aset(h: &mut ElispHost, a: &[Value]) -> R {
     }
     // Emacs names the offending object: `(aset 5 0 1)` is
     // `(wrong-type-argument arrayp 5)`, never a bare `(wrong-type-argument arrayp)`.
-    Err(format!(
-        "wrong-type-argument: arrayp {}",
-        h.print(&a[0], true)
-    ))
+    Err(h.signal_wrong_type("arrayp", &a[0]))
 }
 /// `(fillarray ARRAY ITEM)` — set every element of ARRAY to ITEM, in place.
 /// ARRAY may be a vector or a string; for a string ITEM must be a character
@@ -1837,10 +1798,7 @@ fn fillarray(h: &mut ElispHost, a: &[Value]) -> R {
             return Ok(a[0].clone());
         }
     }
-    Err(format!(
-        "wrong-type-argument: arrayp {}",
-        h.print(&a[0], true)
-    ))
+    Err(h.signal_wrong_type("arrayp", &a[0]))
 }
 
 /// `(store-substring STRING IDX OBJ)` — port of `Fstore_substring` (editfns.c).
@@ -2132,10 +2090,7 @@ fn wrong_char_table(h: &ElispHost, v: &Value) -> String {
 fn symbol_name(h: &mut ElispHost, a: &[Value]) -> R {
     match h.sym_name(&a[0]) {
         Some(s) => Ok(h.new_string(s)),
-        None => Err(format!(
-            "wrong-type-argument: symbolp {}",
-            h.print(&a[0], true)
-        )),
+        None => Err(h.signal_wrong_type("symbolp", &a[0])),
     }
 }
 /// Classify the optional obarray argument shared by `intern`/`intern-soft`/
@@ -2161,12 +2116,7 @@ fn obarray_arg(h: &ElispHost, v: Option<&Value>) -> Result<Option<u32>, String> 
 fn intern_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let name = match h.str_text(&a[0]) {
         Some(s) => s.to_string(),
-        None => {
-            return Err(format!(
-                "wrong-type-argument: stringp {}",
-                h.print(&a[0], true)
-            ))
-        }
+        None => return Err(h.signal_wrong_type("stringp", &a[0])),
     };
     match obarray_arg(h, a.get(1))? {
         // `nil` and `t` are already in the global obarray in Emacs, so interning
@@ -2189,12 +2139,7 @@ fn obarray_make_fn(h: &mut ElispHost, a: &[Value]) -> R {
         match v {
             Value::Int(n) if *n >= 0 => {}
             Value::Undef | Value::Bool(false) => {}
-            _ => {
-                return Err(format!(
-                    "wrong-type-argument: wholenump {}",
-                    h.print(v, true)
-                ))
-            }
+            _ => return Err(h.signal_wrong_type("wholenump", v)),
         }
     }
     Ok(h.alloc(Obj::Obarray(crate::host::ObarrayData {
@@ -2214,7 +2159,7 @@ fn unintern_fn(h: &mut ElispHost, a: &[Value]) -> R {
         Some(s) => s.to_string(),
         None => h
             .sym_name(&a[0])
-            .ok_or_else(|| format!("wrong-type-argument: stringp {}", h.print(&a[0], true)))?,
+            .ok_or_else(|| h.signal_wrong_type("stringp", &a[0]))?,
     };
     let removed = match obarray_arg(h, a.get(1))? {
         None => h.obarray_unintern_global(&name),
@@ -2225,10 +2170,7 @@ fn unintern_fn(h: &mut ElispHost, a: &[Value]) -> R {
 fn make_symbol_fn(h: &mut ElispHost, a: &[Value]) -> R {
     match h.str_text(&a[0]).map(str::to_string) {
         Some(s) => Ok(h.make_symbol(&s)),
-        None => Err(format!(
-            "wrong-type-argument: stringp {}",
-            h.print(&a[0], true)
-        )),
+        None => Err(h.signal_wrong_type("stringp", &a[0])),
     }
 }
 fn set_fn(h: &mut ElispHost, a: &[Value]) -> R {
@@ -2688,10 +2630,7 @@ fn signal_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let is_symbol =
         matches!(symv, Value::Bool(true)) || matches!(h.obj(&symv), Some(Obj::Symbol(_)));
     if !is_symbol {
-        return Err(format!(
-            "wrong-type-argument: symbolp {}",
-            h.print(&symv, true)
-        ));
+        return Err(h.signal_wrong_type("symbolp", &symv));
     }
     let conditions = symbol_get(h, &symv, "error-conditions");
     if is_nil(&conditions) {
@@ -2703,10 +2642,7 @@ fn signal_fn(h: &mut ElispHost, a: &[Value]) -> R {
         return Err(text);
     }
     if !matches!(h.obj(&conditions), Some(Obj::Cons(..))) {
-        return Err(format!(
-            "wrong-type-argument: listp {}",
-            h.print(&conditions, true)
-        ));
+        return Err(h.signal_wrong_type("listp", &conditions));
     }
     let sym = h.sym_name(&symv).unwrap_or_else(|| "error".to_string());
     let display = h.print(&data, true);
@@ -2771,12 +2707,7 @@ fn concat_fn(h: &mut ElispHost, a: &[Value]) -> R {
                         push_char(h, &mut out, &it)?;
                     }
                 }
-                _ => {
-                    return Err(format!(
-                        "wrong-type-argument: sequencep {}",
-                        h.print(v, true)
-                    ))
-                }
+                _ => return Err(h.signal_wrong_type("sequencep", v)),
             },
         }
         // Whatever this argument contributed that was not a string is that many
@@ -4133,10 +4064,7 @@ fn copy_hash_table(h: &mut ElispHost, a: &[Value]) -> R {
 /// (`substring` and `concat` re-add the pairs and reverse them).
 fn copy_string(h: &mut ElispHost, a: &[Value]) -> R {
     let Some(text) = h.str_text(&a[0]).map(str::to_string) else {
-        return Err(format!(
-            "wrong-type-argument: stringp {}",
-            h.print(&a[0], true)
-        ));
+        return Err(h.signal_wrong_type("stringp", &a[0]));
     };
     let src = h.str_arc(&a[0]);
     let (out, dst) = h.new_string_keyed(text);
@@ -4150,10 +4078,7 @@ fn copy_string(h: &mut ElispHost, a: &[Value]) -> R {
 /// `substring`); index handling is then identical to `substring`.
 fn substring_no_properties_fn(h: &mut ElispHost, a: &[Value]) -> R {
     if !h.is_string(&a[0]) {
-        return Err(format!(
-            "wrong-type-argument: stringp {}",
-            h.print(&a[0], true)
-        ));
+        return Err(h.signal_wrong_type("stringp", &a[0]));
     }
     // `substring` carries the slice's text properties; this subr is exactly
     // that slice without them.
@@ -4175,10 +4100,7 @@ fn substring(h: &mut ElispHost, a: &[Value]) -> R {
         None => match h.obj(&a[0]) {
             Some(Obj::Vector(items)) => Seq::Vec(items.clone()),
             _ => {
-                return Err(format!(
-                    "wrong-type-argument: arrayp {}",
-                    h.print(&a[0], true)
-                ));
+                return Err(h.signal_wrong_type("arrayp", &a[0]));
             }
         },
     };
@@ -4186,10 +4108,7 @@ fn substring(h: &mut ElispHost, a: &[Value]) -> R {
     // a float — and a bignum index draws the same signal.
     for idx in a.iter().skip(1) {
         if !is_nil(idx) && !matches!(idx, Value::Int(_)) {
-            return Err(format!(
-                "wrong-type-argument: integerp {}",
-                h.print(idx, true)
-            ));
+            return Err(h.signal_wrong_type("integerp", idx));
         }
     }
     let len = match &seq {
@@ -4434,7 +4353,7 @@ fn string_empty_p(h: &mut ElispHost, a: &[Value]) -> R {
         v if is_nil(v) => Ok(Value::Undef), // symbol name "nil" is non-empty
         v => match h.sym_name(v) {
             Some(name) => Ok(nil_or(name.is_empty())),
-            None => Err(format!("wrong-type-argument: stringp {}", h.print(v, true))),
+            None => Err(h.signal_wrong_type("stringp", v)),
         },
     }
 }
@@ -4446,7 +4365,7 @@ fn string_join(h: &mut ElispHost, a: &[Value]) -> R {
     emacs_length(h, &a[0])?;
     let items = h
         .seq_vec(&a[0])
-        .ok_or_else(|| format!("wrong-type-argument: sequencep {}", h.print(&a[0], true)))?;
+        .ok_or_else(|| h.signal_wrong_type("sequencep", &a[0]))?;
     let sep = a.get(1).cloned().unwrap_or(Value::Undef);
     // Interleave the separator and concatenate: `concat`'s element rules (and its
     // `sequencep` error) are exactly Emacs's here.
@@ -4514,10 +4433,7 @@ fn string_to_list(h: &mut ElispHost, a: &[Value]) -> R {
         Some(items) => Ok(h.list_from(items)),
         None => match h.seq_vec(&a[0]) {
             Some(items) => Ok(h.list_from(items)),
-            None => Err(format!(
-                "wrong-type-argument: sequencep {}",
-                h.print(&a[0], true)
-            )),
+            None => Err(h.signal_wrong_type("sequencep", &a[0])),
         },
     }
 }
@@ -5648,10 +5564,7 @@ fn frexp_fn(h: &mut ElispHost, a: &[Value]) -> R {
 fn isnan_fn(h: &mut ElispHost, a: &[Value]) -> R {
     match a[0] {
         Value::Float(f) => Ok(nil_or(f.is_nan())),
-        _ => Err(format!(
-            "wrong-type-argument: floatp {}",
-            h.print(&a[0], true)
-        )),
+        _ => Err(h.signal_wrong_type("floatp", &a[0])),
     }
 }
 /// The argument of the `f*` rounding subrs (`fround`/`ffloor`/`fceiling`/
@@ -5694,7 +5607,7 @@ fn string_to_number(h: &mut ElispHost, a: &[Value]) -> R {
             let base_i = match bv {
                 Value::Int(n) => *n,
                 v => {
-                    return Err(format!("wrong-type-argument: fixnump {}", h.print(v, true)));
+                    return Err(h.signal_wrong_type("fixnump", v));
                 }
             };
             // Emacs restricts BASE to 2..16 and signals args-out-of-range
@@ -6255,7 +6168,7 @@ fn intern_soft(h: &mut ElispHost, a: &[Value]) -> R {
         // itself in the error data, as Emacs's `CHECK_STRING` does.
         v => h
             .sym_name(v)
-            .ok_or_else(|| format!("wrong-type-argument: stringp {}", h.print(v, true)))?,
+            .ok_or_else(|| h.signal_wrong_type("stringp", v))?,
     };
     match obarray_arg(h, a.get(1))? {
         None => match name.as_str() {
@@ -7158,7 +7071,7 @@ fn string_to_vector(h: &mut ElispHost, a: &[Value]) -> R {
     // empty vector rather than a `stringp` error.
     let items = h
         .seq_vec(&a[0])
-        .ok_or_else(|| format!("wrong-type-argument: sequencep {}", h.print(&a[0], true)))?;
+        .ok_or_else(|| h.signal_wrong_type("sequencep", &a[0]))?;
     Ok(h.alloc(Obj::Vector(items)))
 }
 /// `(logb X)` — the binary exponent of |X|: floor(log2(|X|)).
@@ -7361,7 +7274,7 @@ fn decode_char(h: &mut ElispHost, a: &[Value]) -> R {
                 "ascii" | "eight-bit" | "iso-8859-1" | "ucs" | "unicode" | "unicode-bmp"
             )
         })
-        .ok_or_else(|| format!("wrong-type-argument: charsetp {}", h.print(&a[0], true)))?;
+        .ok_or_else(|| h.signal_wrong_type("charsetp", &a[0]))?;
     let code = decode_char_code_point(h, &a[1])?;
     if !(0..=0xFFFF_FFFF).contains(&code) {
         return Err(
@@ -7436,10 +7349,7 @@ fn car_less_than_car(h: &mut ElispHost, a: &[Value]) -> R {
 fn subr_name(h: &mut ElispHost, a: &[Value]) -> R {
     match h.obj(&a[0]) {
         Some(Obj::Subr { name, .. }) => Ok(h.new_string(name.clone())),
-        _ => Err(format!(
-            "wrong-type-argument: subrp {}",
-            h.print(&a[0], true)
-        )),
+        _ => Err(h.signal_wrong_type("subrp", &a[0])),
     }
 }
 /// `(default-boundp SYMBOL)` — non-nil if SYMBOL has a default value, i.e. its
@@ -8428,10 +8338,7 @@ fn symbol_value_or_nil(h: &mut ElispHost, name: &str) -> Value {
 /// back to `initial-environment` (batch has no frame `display` parameter).
 fn getenv_internal(h: &mut ElispHost, a: &[Value]) -> R {
     let Some(var) = h.str_text(&a[0]).map(str::to_string) else {
-        return Err(format!(
-            "wrong-type-argument: stringp {}",
-            h.print(&a[0], true)
-        ));
+        return Err(h.signal_wrong_type("stringp", &a[0]));
     };
     let env = a.get(1).cloned().unwrap_or(Value::Undef);
     if matches!(h.obj(&env), Some(Obj::Cons(..))) {
@@ -9632,7 +9539,7 @@ fn buffer_local_value_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let idx = match a.get(1) {
         Some(v) if !is_nil(v) => h
             .resolve_buffer(v)
-            .ok_or_else(|| format!("wrong-type-argument: bufferp {}", h.print(v, true)))?,
+            .ok_or_else(|| h.signal_wrong_type("bufferp", v))?,
         _ => h.current,
     };
     h.buffer_local_or_default(&a[0], idx)
@@ -12142,12 +12049,7 @@ fn backward_word(h: &mut ElispHost, a: &[Value]) -> R {
     let neg = match arg {
         Value::Int(n) => Value::Int(-n),
         Value::Float(f) => Value::Float(-f),
-        other => {
-            return Err(format!(
-                "wrong-type-argument: number-or-marker-p {}",
-                h.print(&other, true)
-            ))
-        }
+        other => return Err(h.signal_wrong_type("number-or-marker-p", &other)),
     };
     forward_word(h, &[neg])
 }
@@ -13156,10 +13058,7 @@ fn next_single_property_change_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let limit = limit_arg(h, a.get(3))?;
     if matches!(limit, Value::Bool(true)) {
         // The C code only does CHECK_FIXNUM_COERCE_MARKER on LIMIT.
-        return Err(format!(
-            "wrong-type-argument: integer-or-marker-p {}",
-            h.print(&limit, true)
-        ));
+        return Err(h.signal_wrong_type("integer-or-marker-p", &limit));
     }
     let pos = single_position(h, &obj, &a[0])?;
     let end = object_end(h, &obj);
@@ -13266,12 +13165,7 @@ fn object_intervals_fn(h: &mut ElispHost, a: &[Value]) -> R {
         v if h.is_string(v) => PropObj::Str(h.str_arc(v).expect("checked stringp")),
         v => match h.resolve_buffer(v) {
             Some(bi) if matches!(h.obj(v), Some(Obj::Buffer(_))) => PropObj::Buf(bi),
-            _ => {
-                return Err(format!(
-                    "wrong-type-argument: buffer-or-string-p {}",
-                    h.print(v, true)
-                ))
-            }
+            _ => return Err(h.signal_wrong_type("buffer-or-string-p", v)),
         },
     };
     let base = if matches!(obj, PropObj::Buf(_)) { 1 } else { 0 };
