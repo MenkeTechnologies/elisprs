@@ -2,8 +2,9 @@
 
 ;; fileio.c's handler lookup and variables, ported, then verbatim
 ;; definitions from GNU Emacs 31.1 lisp/files.el in file order:
-;; `file-truename', `file-chase-links', `delete-file', `delete-directory',
-;; `file-name-non-special' and the `file-attribute-*' accessors.  The file
+;; `file-truename', `file-chase-links', `file-size-human-readable',
+;; `delete-file', `delete-directory', `file-name-non-special' and the
+;; `file-attribute-*' accessors.  The file
 ;; primitives themselves (src/builtins.rs) do not dispatch through
 ;; `file-name-handler-alist'; a quoted name "/:..." reaches them as the
 ;; file it quotes.  These functions dispatch as in Emacs.
@@ -258,6 +259,59 @@ it means chase no more than that many links and then stop."
 	(setq count (1+ count))))
     newname))
 
+
+;; A handy function to display file sizes in human-readable form.
+;; See https://en.wikipedia.org/wiki/Kibibyte for the reference.
+(defun file-size-human-readable (file-size &optional flavor space unit)
+  "Produce a string showing FILE-SIZE in human-readable form.
+
+Optional second argument FLAVOR controls the units and the display format:
+
+ If FLAVOR is nil or omitted, each kilobyte is 1024 bytes and the produced
+    suffixes are \"k\", \"M\", \"G\", \"T\", etc.
+ If FLAVOR is `si', each kilobyte is 1000 bytes and the produced suffixes
+    are \"k\", \"M\", \"G\", \"T\", etc.
+ If FLAVOR is `iec', each kilobyte is 1024 bytes and the produced suffixes
+    are \"KiB\", \"MiB\", \"GiB\", \"TiB\", etc.
+
+Optional third argument SPACE is a string put between the number and unit.
+It defaults to the empty string.  We recommend a single space or
+non-breaking space, unless other constraints prohibit a space in that
+position.
+
+Optional fourth argument UNIT is the unit to use.  It defaults to \"B\"
+when FLAVOR is `iec' and the empty string otherwise.  We recommend \"B\"
+in all cases, since that is the standard symbol for byte."
+  (let ((power (if (or (null flavor) (eq flavor 'iec))
+		   1024.0
+		 1000.0))
+	(prefixes '("" "k" "M" "G" "T" "P" "E" "Z" "Y" "R" "Q")))
+    (while (and (>= file-size power) (cdr prefixes))
+      (setq file-size (/ file-size power)
+	    prefixes (cdr prefixes)))
+    (let* ((prefix (car prefixes))
+           (prefixed-unit (if (eq flavor 'iec)
+                              (concat
+                               (if (string= prefix "k") "K" prefix)
+                               (if (string= prefix "") "" "i")
+                               (or unit "B"))
+                            (concat prefix unit))))
+      ;; Mimic what GNU "ls -lh" does:
+      ;; If the formatted size will have just one digit before the decimal...
+      (format (if (and (< file-size 10)
+                       ;; ...and its fractional part is not too small...
+                       (>= (mod file-size 1.0) 0.05)
+                       (< (mod file-size 1.0) 0.95))
+                  ;; ...then emit one digit after the decimal.
+		  "%.1f%s%s"
+	        "%.0f%s%s")
+	      file-size
+              (if (string= prefixed-unit "") "" (or space ""))
+              prefixed-unit))))
+
+(defun file-size-human-readable-iec (size)
+  "Human-readable string for SIZE bytes, using IEC prefixes."
+  (file-size-human-readable size 'iec " "))
 
 (defconst directory-files-no-dot-files-regexp
   "[^.]\\|\\.\\.\\."
