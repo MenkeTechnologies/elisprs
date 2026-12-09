@@ -7856,3 +7856,78 @@ Expectations: `tests/parity_symbol_checks_and_buffer_lookups.rs`.
 
 - `overlay-lists`: its order is that of Emacs's overlay interval tree, which
   elisprs does not have.
+
+## Round 53 — error data objects, generator.el, malformed `let` bindings, `cl-macrolet`
+
+**Oracle: GNU Emacs 31.1** (`emacs -Q --batch -l FILE`, lexical binding, after
+`(require 'cl-lib)` and `(require 'generator)`, each form printed with `%S`).
+Found by `scripts/fuzz_parity.sh` (seeds 1–9, `-n 2000`) and two hand-written
+corpora of everyday forms run through the same harness with `-c`.
+
+### R53-A. ✅ FIXED — a type error's data is the signalled object
+
+Most `wrong-type-argument` sites rendered the offending value into the message
+and re-read it into the condition's data. With `print-length` bound to 0 at the
+signal, `(car (record 'fzr 1))` answered `(wrong-type-argument listp #s(\...))`
+where Emacs has the record itself; the re-read copy was also never `eq` to the
+original. Every such site now goes through `signal_wrong_type`, which carries
+the object.
+
+### R53-B. ✅ FIXED — `subr-arity`, `primitive-function-p`, `atan`, `seq-empty-p`, `kill-buffer`
+
+- `subr-arity` was `func-arity`: a special form's subr answered `(2 . many)`
+  instead of `(2 . unevalled)`, and a symbol was accepted where data.c's
+  `CHECK_SUBR` signals `(wrong-type-argument subrp car)`.
+- `primitive-function-p`, `subr-primitive-p`, `native-comp-function-p`,
+  `subr-native-elisp-p` and `native-comp-available-p` were void.
+- `(atan Y nil)` signalled `numberp`; floatfns.c takes the one-argument branch.
+- `(seq-empty-p '(1 . 2))` signalled `listp`; seq.el's list method is `null`.
+- `(kill-buffer "no-such")` answered nil where `Fkill_buffer` calls `nsberror`;
+  a non-string non-buffer now fails `CHECK_STRING`.
+
+### R53-C. ✅ FIXED — a malformed `let` binding signals when it is reached
+
+`(let ((x 1 2)) x)` answered 1; `Flet`/`FletX` signal
+`(error "`let' bindings can have only one value-form" x 1 2)`, and
+`(let ((x . 1)) x)` / `(let (1) 2)` are `(wrong-type-argument listp 1)`. These
+were compile-time errors that escaped every `condition-case`; the binding's init
+is now compiled as the signal, so it fires in binding order after the earlier
+inits ran.
+
+### R53-D. ✅ FIXED — generator.el is bundled
+
+`iter-defun`, `iter-lambda`, `iter-next`, `iter-yield-from`, `iter-do` and the
+`cl-loop` `iter-by` clause come from the verbatim `generator.el`. Three things
+it needed: font-lock.el's `font-lock-add-keywords` (the MODE branch, called at
+load time through `eval-after-load 'elisp-mode`) with `font-lock-remove-keywords`
+and their alists; alloc.c's `make-finalizer` (a `finalizer` object that holds
+its function — elisprs has no collector, so it is never called, as in a session
+that never collects it); and cl-macs.el's `cl-macrolet`, ported verbatim. The
+old one walked BODY substituting local macro calls, so a call another macro's
+expansion produced — `iter-yield` inside `iter-yield-from` — stayed unexpanded.
+It now expands BODY under `macroexpand-all-environment`, as upstream.
+
+Expectations: `tests/parity_error_data_generators_and_let_bindings.rs`.
+
+### R53-E. ✅ FIXED — `file-size-human-readable`
+
+files.el's `file-size-human-readable` and `file-size-human-readable-iec`,
+verbatim in `src/lisp/files-31.el`.
+
+### Not followed, and why
+
+- EIEIO (`defclass`, `make-instance`, `oref`): `eieio-core.el` is built on
+  cl-generic.el's generalizer protocol (`cl-generic-define-generalizer`), and
+  elisprs's `cl-defgeneric` is its own dispatcher without one.
+- `where-is-internal` with a single KEYMAP searches only it; keymap.c adds
+  `current_global_map`, and nil means `current-active-maps`, which is void.
+  elisprs's global map also lacks bindings batch Emacs has (`C-k`).
+- `event-basic-type` on a symbol reads the `event-symbol-elements` cache, which
+  batch Emacs has for every symbol its startup parsed; elisprs parses on
+  demand, so `(event-basic-type 'M-f2)` is `f2` here and nil there.
+- `(progn (require 'generator) (iter-defun ...))` nested inside another form
+  compiles the `iter-defun` call before `require` runs; Emacs's `eval` expands
+  it when reached. A top-level `progn` is spliced and works.
+- Raw-byte characters (`(string #x3fffff)`), `json-serialize`'s unibyte result,
+  `encode-coding-string` and `string-limit` with a coding system all need
+  unibyte strings (see above).

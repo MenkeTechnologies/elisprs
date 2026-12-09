@@ -6,6 +6,16 @@ All notable changes to elisprs are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **Round 53 parity vs Emacs 31.1** (see BUGS.md): type errors carry the
+  signalled object as their data; generator.el is bundled (`iter-defun`,
+  `iter-lambda`, `iter-next`, `iter-yield-from`, `iter-do`) with
+  font-lock.el's `font-lock-add-keywords`, `make-finalizer` and cl-macs.el's
+  `cl-macrolet`, which now expands under `macroexpand-all-environment`; a
+  malformed `let` binding signals at runtime as `Flet` does; `subr-arity`
+  reports `unevalled` and checks for a subr; `primitive-function-p`,
+  `subr-primitive-p`, `native-comp-function-p`, `file-size-human-readable`
+  are defined; `(atan Y nil)`, `seq-empty-p` on an improper list and
+  `kill-buffer` of an unknown name follow Emacs.
 - **Round 50 parity vs Emacs 31.1** (see BUGS.md):
   `current-bidi-paragraph-direction` is xdisp.c's over bidi.c's paragraph
   search (first strong character of point's paragraph, isolates skipped,
