@@ -16,6 +16,7 @@ pub mod bundled;
 pub mod cache;
 pub mod compiler;
 pub mod dap;
+pub mod effects;
 pub mod embed;
 pub mod fileio;
 pub mod freevars;
@@ -135,8 +136,8 @@ fn splice_top_forms(h: &mut host::ElispHost, forms: Vec<Value>) -> Vec<Value> {
 /// `defmacro`/`defvar` is already in effect for the forms that follow it. Does
 /// NOT reset the host or (re)load the prelude — the caller owns host lifecycle.
 ///
-/// Returns the compiled per-form chunks (for the bytecode cache) and the value
-/// of the last form. This is the single "run these forms in the live host"
+/// Returns the value of the last form, and appends each form as the bytecode
+/// cache keeps it to `record` when there is one. This is the single "run these forms in the live host"
 /// machinery shared by `eval_forms`, `eval_file`'s cache-miss path, and the
 /// `load` builtin, so none of them re-implement a divergent evaluator.
 ///
@@ -150,7 +151,8 @@ fn splice_top_forms(h: &mut host::ElispHost, forms: Vec<Value>) -> Vec<Value> {
 pub(crate) fn run_top_forms(
     src: &str,
     load_buffer: Option<Value>,
-) -> Result<(Vec<fusevm::Chunk>, Value), String> {
+    mut record: Option<&mut Vec<cache::CachedForm>>,
+) -> Result<Value, String> {
     let loading = load_buffer.is_some();
     // Rewrite any inline `rust { ... }` FFI block into a `(__rust-compile ...)`
     // call before the reader runs (no-op when the source has no `rust` token).
@@ -171,9 +173,9 @@ pub(crate) fn run_top_forms(
         forms
     };
     let mut stream = loading.then(|| reader::FormStream::new(&src));
-    let mut chunks = Vec::new();
     let mut last = Value::Undef;
     loop {
+        let position = stream.as_ref().map_or(0, reader::FormStream::position);
         let forms = match host::with_host(|h| read_forms(h, &mut stream)) {
             Ok(Some(forms)) => forms,
             Ok(None) => break,
@@ -188,49 +190,108 @@ pub(crate) fn run_top_forms(
             }
             Err(e) => return Err(e),
         };
-        run_forms(&forms, loading, &mut chunks, &mut last)?;
+        run_forms(&forms, loading, position, &mut record, &mut last)?;
         if stream.is_none() {
             break;
         }
     }
-    Ok((chunks, last))
+    Ok(last)
 }
 
-/// Macro-expand, lower and run FORMS in order, collecting their chunks.
+/// Macro-expand, lower and run FORMS in order, recording them for the cache.
+/// `position` is where the reader started on them.
 fn run_forms(
     forms: &[Value],
     loading: bool,
-    chunks: &mut Vec<fusevm::Chunk>,
+    position: usize,
+    record: &mut Option<&mut Vec<cache::CachedForm>>,
     last: &mut Value,
 ) -> Result<(), String> {
-    for form in forms {
-        // Macro-expand + lower with the host marked as COMPILING, so a symbol
-        // interned here is recorded as a literal of the file rather than as
-        // something the program interned while running. Only the first kind
-        // belongs in the cached heap image's obarray (see
-        // `ElispHost::compile_interned`); the guard is restored even on the error
-        // path, because `macroexpand_all` runs user macro bodies and one of them
-        // signalling must not leave the host stuck in compile mode.
-        let prev = host::with_host(|h| h.set_compiling_form(true));
-        let lowered = (|| -> Result<fusevm::Chunk, String> {
-            let expanded = if loading {
-                host::macroexpand_for_load(form)?
-            } else {
-                host::macroexpand_all(form)?
-            };
-            host::with_host(|h| compiler::compile_top(h, &expanded))
-        })();
-        host::with_host(|h| h.set_compiling_form(prev));
+    for (index, form) in forms.iter().enumerate() {
+        let start = record
+            .is_some()
+            .then(|| host::with_host(|h| h.begin_expansion()));
+        let lowered = expand_and_lower(form, loading);
+        let expansion = start.map(|start| host::with_host(|h| h.end_expansion(start)));
         let chunk = lowered?;
-        chunks.push(chunk.clone());
+        if let (Some(record), Some(expansion)) = (record.as_deref_mut(), expansion) {
+            let action = match expansion {
+                effects::Expansion::Replayable(replay) => {
+                    cache::FormAction::Run(replay, chunk.clone())
+                }
+                effects::Expansion::Effectful => cache::FormAction::Expand,
+            };
+            record.push(cache::CachedForm {
+                position,
+                index,
+                action,
+            });
+        }
         *last = host::run_chunk(chunk)?;
     }
     Ok(())
 }
 
+/// Macro-expand and lower one top-level form with the host marked as COMPILING,
+/// so a symbol interned here is recorded as a literal of the file rather than
+/// as something the program interned while running. Only the first kind belongs
+/// in the cached heap image's obarray (see `ElispHost::compile_interned`); the
+/// guard is restored even on the error path, because `macroexpand_all` runs user
+/// macro bodies and one of them signalling must not leave the host stuck in
+/// compile mode.
+fn expand_and_lower(form: &Value, loading: bool) -> Result<fusevm::Chunk, String> {
+    let prev = host::with_host(|h| h.set_compiling_form(true));
+    let lowered = if loading {
+        host::macroexpand_for_load(form)
+    } else {
+        host::macroexpand_all(form)
+    }
+    .and_then(|expanded| host::with_host(|h| compiler::compile_top(h, &expanded)));
+    host::with_host(|h| h.set_compiling_form(prev));
+    lowered
+}
+
+/// Run the forms of a cached file in order. SRC is read only for the ones whose
+/// expansion has to happen again.
+fn run_cached_forms(src: &str, forms: Vec<cache::CachedForm>) -> Result<Value, String> {
+    let mut stream: Option<reader::FormStream> = None;
+    // The forms last read, and where: a spliced `progn` yields several.
+    let mut unit: (usize, Vec<Value>) = (usize::MAX, Vec::new());
+    let mut last = Value::Undef;
+    for form in forms {
+        let chunk = match form.action {
+            cache::FormAction::Run(replay, chunk) => {
+                host::with_host(|h| h.replay_expansion(replay));
+                chunk
+            }
+            cache::FormAction::Expand => {
+                if unit.0 != form.position {
+                    let stream = stream
+                        .get_or_insert_with(|| reader::FormStream::new(&rust_ffi::desugar(src)));
+                    stream.seek(form.position);
+                    let forms = host::with_host(|h| {
+                        let prev = h.set_compiling_form(true);
+                        let read = stream.next_form(h);
+                        h.set_compiling_form(prev);
+                        read.map(|f| splice_top_forms(h, f.into_iter().collect()))
+                    })?;
+                    unit = (form.position, forms);
+                }
+                let source = unit
+                    .1
+                    .get(form.index)
+                    .ok_or("cached form is missing from its source")?;
+                expand_and_lower(source, true)?
+            }
+        };
+        last = host::run_chunk(chunk)?;
+    }
+    Ok(last)
+}
+
 /// Evaluate a sequence of top-level forms (macro-expand → lower → run).
 fn eval_forms(src: &str) -> Result<Value, String> {
-    run_top_forms(src, None).map(|(_, last)| last)
+    run_top_forms(src, None, None)
 }
 
 /// callproc.c `set_initial_environment`: `process-environment` is the
@@ -588,7 +649,7 @@ pub fn eval_file_as(path: &str, entry: EntryPoint) -> Result<Value, String> {
     let debug = std::env::var_os("ELISPRS_CACHE_DEBUG").is_some();
     if let Some(cached) = cache::get(path, mtime_ns, &schema_key) {
         let cache::CachedScript {
-            chunks,
+            forms,
             heap,
             oclosure_meta,
             introspection_cells,
@@ -597,7 +658,14 @@ pub fn eval_file_as(path: &str, entry: EntryPoint) -> Result<Value, String> {
             base_len,
         } = cached;
         if debug {
-            eprintln!("elisprs: cache HIT  {path} ({} chunks)", chunks.len());
+            let expanded = forms
+                .iter()
+                .filter(|f| matches!(f.action, cache::FormAction::Expand))
+                .count();
+            eprintln!(
+                "elisprs: cache HIT  {path} ({} forms, {expanded} expanded again)",
+                forms.len()
+            );
         }
         host::reset_host();
         host::with_host(|h| {
@@ -621,13 +689,7 @@ pub fn eval_file_as(path: &str, entry: EntryPoint) -> Result<Value, String> {
             h.import_buffer_state(buffer_state);
         });
         install_entry_point_state(path, &src, entry);
-        return with_load_file_name(path, &src, || {
-            let mut last = Value::Undef;
-            for chunk in chunks {
-                last = host::run_chunk(chunk)?;
-            }
-            Ok(last)
-        });
+        return with_load_file_name(path, &src, || run_cached_forms(&src, forms));
     }
     if debug {
         eprintln!("elisprs: cache MISS {path}");
@@ -654,8 +716,9 @@ pub fn eval_file_as(path: &str, entry: EntryPoint) -> Result<Value, String> {
     // Bind load-file-name only while the forms run; unbind before the clean heap
     // image is captured so the cached image carries no transient load binding.
     let load_buffer = host::with_host(|h| h.load_buffer_object());
-    let (chunks, last) = with_load_file_name(path, &src, || {
-        run_top_forms(&src, Some(load_buffer.clone()))
+    let mut forms = Vec::new();
+    let last = with_load_file_name(path, &src, || {
+        run_top_forms(&src, Some(load_buffer.clone()), Some(&mut forms))
     })?;
     // Only the part of the image this FILE owns: `clean_prelude` is the rest,
     // and the cache stores it once per shard rather than once per entry.
@@ -667,7 +730,7 @@ pub fn eval_file_as(path: &str, entry: EntryPoint) -> Result<Value, String> {
         mtime_ns,
         &schema_key,
         cache::ScriptParts {
-            chunks: &chunks,
+            forms: &forms,
             prelude_heap: &clean_prelude,
             heap_tail: &heap_tail,
             oclosure_meta: &oclosure_meta,

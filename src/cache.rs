@@ -32,9 +32,11 @@
 //!   - **`stats` / `clear` / `evict_stale` / `cache_enabled`** management
 //!     surface, matching the other four frontends.
 
+use crate::effects::Replay;
 use crate::host::SerObj;
 use fusevm::Chunk;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as IoWrite;
@@ -128,7 +130,14 @@ pub const SHARD_MAGIC: u32 = 0x454C_5350;
 /// v17: `SerObj::CharTable` stores the sub-char-table tree (`contents`, flattened,
 /// and the cached `ascii` slot) instead of a run list (`ranges`), so a char-table
 /// keeps the layout `prin1` shows across a warm run.
-pub const SHARD_FORMAT_VERSION: u32 = 17;
+///
+/// v18: `Entry::forms` holds [`CachedForm`]s instead of bare chunks. Expanding a
+/// form can change the interpreter (`cl-defstruct` registers its class, an
+/// `eval-and-compile` defines functions), and a v17 entry replayed only the
+/// expansion, so a later `cl-defmethod` on that struct was "Unknown specializer"
+/// on a warm run. `heap_tail` no longer marks symbols special for the same
+/// reason: each form replays its own.
+pub const SHARD_FORMAT_VERSION: u32 = 18;
 
 /// The cache schema key: elisprs version + a builtin/prelude fingerprint. A
 /// shard built under a different key is ignored (and overwritten on the next
@@ -146,6 +155,27 @@ pub fn schema_key(builtin_fingerprint: u64) -> String {
         segment.hash(&mut hasher);
     }
     format!("{}-{:016x}", env!("CARGO_PKG_VERSION"), hasher.finish())
+}
+
+/// One top-level form of a cached file.
+#[derive(Serialize, Deserialize)]
+pub struct CachedForm {
+    /// Character index in the source where the reader started on it.
+    pub position: usize,
+    /// Which form it is of those read there: a top-level `progn` is spliced.
+    pub index: usize,
+    /// How a hit runs it.
+    pub action: FormAction,
+}
+
+/// What a cache hit does for a form.
+#[derive(Serialize, Deserialize)]
+pub enum FormAction {
+    /// Apply what expanding it changed, then run its compiled expansion.
+    Run(Replay, Chunk),
+    /// Read, expand and lower it again: expanding it changed state that a
+    /// [`Replay`] does not describe, and later forms may depend on that.
+    Expand,
 }
 
 /// Shard header: format identity + provenance. Guards against wrong-format,
@@ -169,7 +199,7 @@ struct Entry {
     binary_mtime_at_cache: i64,
     /// Unix seconds the entry was written.
     cached_at_secs: i64,
-    /// bincode `fusevm::Chunk`, one per top-level form.
+    /// bincode [`CachedForm`], one per top-level form.
     forms: Vec<Vec<u8>>,
     /// bincode `Vec<SerObj>` — `arena[prelude_end..]`, the objects THIS file
     /// created, cleaned of its own run-time effects. The image a hit replays is
@@ -480,7 +510,7 @@ fn write_shard(shard: &Shard) -> std::io::Result<()> {
 /// Everything a cache hit has to replay: the compiled chunks plus the host state
 /// that building them produced but the arena does not hold.
 pub struct CachedScript {
-    pub chunks: Vec<Chunk>,
+    pub forms: Vec<CachedForm>,
     pub heap: Vec<SerObj>,
     pub oclosure_meta: Vec<(u32, u32, Vec<u32>)>,
     pub introspection_cells: Vec<(u32, fusevm::Value)>,
@@ -514,7 +544,7 @@ pub fn get(path: &str, mtime_ns: i64, schema_key: &str) -> Option<CachedScript> 
             return None;
         }
     }
-    let chunks: Vec<Chunk> = entry
+    let forms: Vec<CachedForm> = entry
         .forms
         .iter()
         .map(|b| bincode::deserialize(b))
@@ -547,7 +577,7 @@ pub fn get(path: &str, mtime_ns: i64, schema_key: &str) -> Option<CachedScript> 
     let buffer_state: crate::host::BufferState =
         bincode::deserialize(&shard.base.buffer_state).ok()?;
     Some(CachedScript {
-        chunks,
+        forms,
         heap,
         oclosure_meta,
         introspection_cells,
@@ -563,7 +593,7 @@ pub fn get(path: &str, mtime_ns: i64, schema_key: &str) -> Option<CachedScript> 
 /// One argument rather than six: `clippy::too_many_arguments` fails the build
 /// at 8 (`-D warnings` in CI), and the pieces travel together anyway.
 pub struct ScriptParts<'a> {
-    pub chunks: &'a [Chunk],
+    pub forms: &'a [CachedForm],
     /// `arena[builtin_count, prelude_end)` — the shared base. Written once per
     /// shard; identical for every script this binary compiles.
     pub prelude_heap: &'a [SerObj],
@@ -580,7 +610,7 @@ pub struct ScriptParts<'a> {
 /// an exclusive `flock` so concurrent writers can't clobber each other's shard.
 pub fn put(path: &str, mtime_ns: i64, schema_key: &str, parts: ScriptParts<'_>) {
     let ScriptParts {
-        chunks,
+        forms,
         prelude_heap,
         heap_tail,
         oclosure_meta,
@@ -591,7 +621,7 @@ pub fn put(path: &str, mtime_ns: i64, schema_key: &str, parts: ScriptParts<'_>) 
     if !cache_enabled() {
         return;
     }
-    let Ok(forms) = chunks
+    let Ok(forms) = forms
         .iter()
         .map(bincode::serialize)
         .collect::<Result<Vec<_>, _>>()

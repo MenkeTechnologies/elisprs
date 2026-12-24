@@ -48,6 +48,16 @@ impl FormStream {
         }
     }
 
+    /// The character index the next read starts at.
+    pub fn position(&self) -> usize {
+        self.r.pos
+    }
+
+    /// Continue reading at character index `position`.
+    pub fn seek(&mut self, position: usize) {
+        self.r.pos = position;
+    }
+
     /// The next top-level form, or `None` at the end of the source.
     pub fn next_form(&mut self, h: &mut ElispHost) -> Result<Option<Value>, String> {
         self.r.skip_ws();

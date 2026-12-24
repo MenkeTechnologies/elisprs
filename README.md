@@ -210,6 +210,7 @@ elisp cells (cons / symbol / vector / closure / macro / subr) live in the `Elisp
 | `src/timefns.rs` | Lisp timestamps, ported from timefns.c |
 | `src/json.rs` | Native JSON primitives (`json-parse-string`, `json-serialize`, ...) |
 | `src/cache.rs` | rkyv bytecode cache at `~/.elisprs/scripts.rkyv` |
+| `src/effects.rs` | The heap's write journal: what macro-expanding a form changed, for the bytecode cache |
 | `src/tiers.rs` | `--tiers` execution-tier report |
 | `src/rust_ffi.rs` | Inline `rust { ... }` FFI block desugaring |
 | `src/repl.rs` · `src/banner.rs` | reedline REPL and its stats banner |

@@ -3547,6 +3547,7 @@ fn message_fn(h: &mut ElispHost, a: &[Value]) -> R {
     } else {
         Some(el_format_message(h, a)?)
     };
+    h.arena.note_effect();
     if h.need_newline {
         h.need_newline = false;
         eprintln!();
@@ -3744,8 +3745,11 @@ fn ht_ensure_index(h: &mut ElispHost, v: &Value) -> Result<(), String> {
         .iter()
         .map(|(i, k)| (*i, hash_key(h, test, k)))
         .collect();
-    if let Some(t) = ht_mut(h, v) {
-        t.reindex(&hashes);
+    // An index is not Lisp-visible state, so filling one in is not a change.
+    if let Value::Obj(id) = v {
+        if let Some(Obj::HashTable(t)) = h.arena.get_mut_unjournalled(*id as usize) {
+            t.reindex(&hashes);
+        }
     }
     Ok(())
 }

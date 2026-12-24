@@ -14,6 +14,7 @@
 //! re-entrant entry point and only ever borrows the host for short, nested-free
 //! operations.
 
+use crate::effects::{same_cell, Arena, Expansion};
 use fusevm::{Chunk, NumOp, VMResult, Value, VM};
 use indexmap::IndexMap;
 use num_bigint::BigInt;
@@ -1431,7 +1432,7 @@ impl std::io::Read for StdinSource {
 
 #[derive(Clone)]
 pub struct ElispHost {
-    pub(crate) arena: Vec<Obj>,
+    pub(crate) arena: Arena,
     /// The windows, frames and window configurations of [`crate::window`],
     /// the selected ones, and window.c's counters.
     pub(crate) windows: Vec<crate::window::WindowData>,
@@ -1753,8 +1754,8 @@ impl ClosureSrc {
 
 /// The cells of a symbol that the *running* file may mutate, snapshotted before
 /// it runs so a cached heap image can roll them back (the cached chunks replay
-/// every one of them on a hit). `special` is absent on purpose: the compiler sets
-/// it, and a cache hit does not compile.
+/// every one of them on a hit). `special` is absent: `install` sets it for the
+/// builtins, and a file's own is replayed with its forms (`crate::effects`).
 /// The prelude-built per-buffer state a cache hit has to restore; see
 /// [`ElispHost::export_buffer_state`].
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1770,6 +1771,58 @@ pub struct SymbolBaseline {
     pub function: Option<Value>,
     pub buffer_local_auto: bool,
     pub alias_of: Option<u32>,
+}
+
+/// The state outside the arena that [`ElispHost::end_expansion`] compares.
+pub(crate) struct ExpansionStart {
+    match_data: Option<MatchData>,
+    current: usize,
+    buffers: Vec<BufferMark>,
+}
+
+/// What identifies a buffer's contents and position, and its local bindings.
+#[derive(PartialEq)]
+struct BufferPosition {
+    name: Option<String>,
+    modiff: i64,
+    point: usize,
+    begv: usize,
+    zv: usize,
+}
+
+struct BufferMark {
+    position: BufferPosition,
+    locals: IndexMap<u32, Option<Value>>,
+}
+
+impl BufferPosition {
+    fn of(b: &EditBuffer) -> BufferPosition {
+        BufferPosition {
+            name: b.name.clone(),
+            modiff: b.mods.modiff,
+            point: b.point,
+            begv: b.begv,
+            zv: b.zv,
+        }
+    }
+}
+
+impl BufferMark {
+    fn of(b: &EditBuffer) -> BufferMark {
+        BufferMark {
+            position: BufferPosition::of(b),
+            locals: b.locals.clone(),
+        }
+    }
+
+    fn matches(&self, b: &EditBuffer) -> bool {
+        self.position == BufferPosition::of(b)
+            && self.locals.len() == b.locals.len()
+            && self
+                .locals
+                .iter()
+                .all(|(id, old)| b.locals.get(id).is_some_and(|new| same_cell(old, new)))
+    }
 }
 
 /// Type + slot layout attached to an [`Obj::Closure`] to make it an OClosure.
@@ -1922,7 +1975,7 @@ fn adj_del(m: &mut usize, from: usize, to: usize) {
 
 /// Result of the most recent `string-match`, in *character* positions (elisp
 /// indexes strings by character, not byte).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MatchData {
     pub subject: String,
     /// `spans[0]` is the whole match; `spans[n]` is capture group `n`. A group
@@ -1945,7 +1998,7 @@ impl Default for ElispHost {
 impl ElispHost {
     pub fn new() -> Self {
         let mut h = ElispHost {
-            arena: Vec::new(),
+            arena: Arena::default(),
             windows: Vec::new(),
             frames: Vec::new(),
             window_configs: Vec::new(),
@@ -3856,6 +3909,81 @@ impl ElispHost {
         std::mem::replace(&mut self.compiling_form, on)
     }
 
+    /// Start watching what expanding and lowering one top-level form changes.
+    /// See [`crate::effects`].
+    pub(crate) fn begin_expansion(&mut self) -> ExpansionStart {
+        self.arena.begin_journal();
+        ExpansionStart {
+            match_data: self.match_data.clone(),
+            current: self.current,
+            buffers: self.buffers.iter().map(BufferMark::of).collect(),
+        }
+    }
+
+    /// Stop watching, and report what changed since `start`.
+    pub(crate) fn end_expansion(&mut self, start: ExpansionStart) -> Expansion {
+        let Expansion::Replayable(mut replay) = self.arena.end_journal() else {
+            return Expansion::Effectful;
+        };
+        let buffers_changed = self.current != start.current
+            || start
+                .buffers
+                .iter()
+                .zip(&self.buffers)
+                .any(|(mark, b)| !mark.matches(b))
+            || self.buffers[start.buffers.len()..]
+                .iter()
+                .any(|b| b.name.is_some());
+        let match_data_changed = self.match_data != start.match_data;
+        // A match in a buffer the expander made cannot be carried over: a hit
+        // does not make that buffer.
+        let match_in_new_buffer = self
+            .match_data
+            .as_ref()
+            .and_then(|m| m.buffer)
+            .is_some_and(|b| b >= start.buffers.len());
+        if buffers_changed || (match_data_changed && match_in_new_buffer) {
+            return Expansion::Effectful;
+        }
+        if match_data_changed {
+            replay.match_data = self.match_data.clone();
+        }
+        Expansion::Replayable(replay)
+    }
+
+    /// Apply what expanding a form did, on a cache hit that skips expanding it.
+    pub(crate) fn replay_expansion(&mut self, replay: crate::effects::Replay) {
+        for id in replay.special {
+            if let Obj::Symbol(s) = &mut self.arena[id as usize] {
+                s.special = true;
+            }
+        }
+        for (id, value) in replay.values {
+            if let Obj::Symbol(s) = &mut self.arena[id as usize] {
+                s.value = Some(value);
+            }
+        }
+        if replay.match_data.is_some() {
+            self.match_data = replay.match_data;
+        }
+    }
+
+    /// A closure that predates the expansion being watched is about to run: a
+    /// `setq` in it can change the bindings it captured.
+    fn watch_captured_env(&mut self, object: &Value, env: &Lex) {
+        let Value::Obj(id) = object else { return };
+        if !self.arena.journals(*id) {
+            return;
+        }
+        let mut cur = env.clone();
+        while let Some(scope) = cur {
+            if !scope.is_declaration() {
+                self.arena.watch_cell(scope.value_cell());
+            }
+            cur = scope.parent_lex();
+        }
+    }
+
     /// Whether the symbol at `id` was interned while compiling. See
     /// [`Self::compile_interned`].
     fn interned_at_compile_time(&self, id: u32) -> bool {
@@ -4138,9 +4266,10 @@ impl ElispHost {
         //     binding the cold run never had.
         //
         // So: prelude objects come from the snapshot taken before the run, and
-        // objects the file itself created keep only what the COMPILER gave them
-        // (`special` — a cache hit does not compile, so nothing would set it
-        // again); everything the chunks set at run time is cleared.
+        // objects the file itself created are cleared of everything: what the
+        // chunks set at run time they set again, and what expanding or lowering
+        // a form set (`special` among it) is replayed form by form
+        // (`crate::effects`), so it is not there before the form that sets it.
         let mut out: Vec<SerObj> = Vec::with_capacity(self.arena.len() - prelude_end);
         for (off, o) in self.arena[prelude_end..].iter().enumerate() {
             let id = (prelude_end + off) as u32;
@@ -4149,7 +4278,7 @@ impl ElispHost {
                     name: s.name.clone(),
                     value: None,
                     function: None,
-                    special: s.special,
+                    special: s.special && s.name.starts_with(':'),
                     buffer_local_auto: false,
                     alias_of: None,
                     // NOT `symbol_is_interned`: a symbol the RUN interned is not
@@ -5396,6 +5525,7 @@ impl ElispHost {
 
     /// Write `s` to stdout, or to the capture buffer when one is on.
     pub fn write_stdout(&mut self, s: &str) {
+        self.arena.note_effect();
         use std::io::Write;
         match &mut self.capture {
             Some(buf) => buf.push_str(s),
@@ -8522,6 +8652,7 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
             // `CALL`, `funcall` and `apply` funnels through here, so the DAP
             // function-breakpoint check is hooked once rather than per caller.
             crate::dap::enter_function(&callee);
+            with_host(|h| h.watch_captured_env(&object, &env));
             run_closure(&params, &body, env, dynamic, args)
         }
     }
@@ -8925,6 +9056,7 @@ pub fn macroexpand_1(form: &Value) -> Result<Option<Value>, String> {
                     h.signal_macro_wrong_nargs(&object, &params, args.len())
                 }));
             }
+            with_host(|h| h.watch_captured_env(&object, &env));
             Ok(Some(run_closure(&params, &body, env, dynamic, &args)?))
         }
         None => Ok(None),
@@ -9769,7 +9901,7 @@ fn intrinsic_load(f: &Value, args: &[Value]) -> Result<Value, String> {
     // `(buffer-list)` while it runs and gone afterward.
     let load_buf = with_host(|h| h.open_load_buffer(&src, false));
     let load_obj = with_host(|h| h.buffer_object(load_buf));
-    let result = crate::run_top_forms(&src, Some(load_obj));
+    let result = crate::run_top_forms(&src, Some(load_obj), None);
     with_host(|h| {
         let obj = h.buffer_object(load_buf);
         h.kill_buffer(Some(&obj));

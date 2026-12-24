@@ -544,7 +544,7 @@ impl Dap {
 fn global_variables() -> Vec<J> {
     with_host(|h| {
         let mut out = Vec::new();
-        for obj in &h.arena {
+        for obj in h.arena.iter() {
             if let Obj::Symbol(s) = obj {
                 if let Some(v) = &s.value {
                     out.push(json!({

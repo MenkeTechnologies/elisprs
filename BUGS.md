@@ -8038,3 +8038,32 @@ it. Expectations: `tests/parity_required_libraries.rs`.
 - A call or binding list that is a circular `#1=` structure: the compiler
   allocates without bound. Emacs loops forever on most of them, but reads
   `#1=[a #1#]` as a constant.
+
+## Round 56 — a warm cache lost what macro expansion did
+
+### R56-A. ✅ FIXED — expansion effects on a cache hit
+
+`load` expands a form and then evaluates the expansion, and expanding can change
+the interpreter: `cl-defstruct` registers its class and declares
+`cl-struct-NAME-tags` special, `eval-and-compile` defines functions, a user's
+macro may `push` onto a list. The bytecode cache kept only the compiled
+expansions, so a second run of such a file started without those changes:
+`Unknown specializer circle`, `(void-variable cl-struct-hfu-doc-tags)`.
+
+The heap now journals writes while a form is being expanded (`src/effects.rs`).
+Special declarations, variables left holding a number, boolean or nil, and match
+data are stored with the form and applied on a hit. A form whose expansion
+changed anything else is read and expanded again on a hit, at its place among the
+others. Tests: `tests/cache_expansion_effects.rs`.
+
+### R56-B. ✅ FIXED — `fuzz/corpus/compile` was missing from the repository
+
+`tests/fuzz_smoke.rs` replays it. A `compile` pattern in a global ignore file had
+kept the seeds out.
+
+### Not followed, and why
+
+- A text property that an expander puts on an existing string, and a file or
+  process an expander creates, are not journalled: a hit does not repeat them.
+- `(let ((n 0)) (defmacro m () n))`: the macro does not capture `n`, cold or
+  warm.
