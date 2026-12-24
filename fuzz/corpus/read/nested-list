@@ -1,0 +1,1 @@
+(defun f (x) (let ((y (* x 2))) (if (> y 10) (list y x) `(,y ,@(list x)))))
