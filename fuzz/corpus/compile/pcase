@@ -1,0 +1,1 @@
+(pcase x (`(,a . ,b) (list a b)) ((pred stringp) 1) ((and n (guard (> n 0))) n) (_ nil))

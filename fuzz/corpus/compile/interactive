@@ -1,0 +1,1 @@
+(defun cmd (arg) (interactive "p\nsName: ") arg)

@@ -1,0 +1,1 @@
+(defun f (n &optional m &rest r) (let ((acc 0)) (dotimes (i n) (setq acc (+ acc i))) acc))
