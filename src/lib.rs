@@ -217,7 +217,7 @@ fn run_forms(
         if let (Some(record), Some(expansion)) = (record.as_deref_mut(), expansion) {
             let action = match expansion {
                 effects::Expansion::Replayable(replay) => {
-                    cache::FormAction::Run(replay, chunk.clone())
+                    cache::FormAction::Run(replay, Box::new(chunk.clone()))
                 }
                 effects::Expansion::Effectful => cache::FormAction::Expand,
             };
@@ -262,7 +262,7 @@ fn run_cached_forms(src: &str, forms: Vec<cache::CachedForm>) -> Result<Value, S
         let chunk = match form.action {
             cache::FormAction::Run(replay, chunk) => {
                 host::with_host(|h| h.replay_expansion(replay));
-                chunk
+                *chunk
             }
             cache::FormAction::Expand => {
                 if unit.0 != form.position {

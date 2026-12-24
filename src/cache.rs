@@ -172,7 +172,7 @@ pub struct CachedForm {
 #[derive(Serialize, Deserialize)]
 pub enum FormAction {
     /// Apply what expanding it changed, then run its compiled expansion.
-    Run(Replay, Chunk),
+    Run(Replay, Box<Chunk>),
     /// Read, expand and lower it again: expanding it changed state that a
     /// [`Replay`] does not describe, and later forms may depend on that.
     Expand,

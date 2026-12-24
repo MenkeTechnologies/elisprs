@@ -9,12 +9,10 @@
 //!
 //! [`Arena`] is the heap with a write journal. While a form is being expanded
 //! and lowered the journal holds the original contents of every object that
-//! already existed and was written to; [`ElispHost::end_expansion`] compares
+//! already existed and was written to; `ElispHost::end_expansion` compares
 //! them with the heap afterwards and reports an [`Expansion`]. Objects created
 //! by the expansion itself are not changes: nothing outside it can see them
 //! except through a changed object.
-//!
-//! [`ElispHost::end_expansion`]: crate::host::ElispHost::end_expansion
 
 use crate::host::{MatchData, Obj};
 use fusevm::Value;
