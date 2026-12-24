@@ -1512,6 +1512,13 @@ pub struct ElispHost {
     /// Tags of the `catch` frames currently active, so `throw` can detect when no
     /// matching catch exists and signal `no-catch` (like Emacs) instead of leaking.
     pub(crate) catch_tags: Vec<Value>,
+    /// Active `handler-bind` and `condition-case` handlers, innermost last; see
+    /// [`run_signal_handlers`]. `condition-case` only registers itself while a
+    /// `handler-bind` is active, since nothing else reads the stack.
+    pub(crate) handlers: Vec<HandlerFrame>,
+    /// The error whose `handler-bind` handlers have run already, so that the
+    /// frames it unwinds through do not run them again.
+    pub(crate) signaled: Option<String>,
     /// The structured error object `(ERROR-SYMBOL . DATA)` from the most recent
     /// `signal`/`error`, so `condition-case` can bind the handler variable to the
     /// real list (not a re-parsed string). Cleared when entering a c-c body.
@@ -1962,6 +1969,8 @@ impl ElispHost {
             error: None,
             pending_throw: None,
             catch_tags: Vec::new(),
+            handlers: Vec::new(),
+            signaled: None,
             pending_error: None,
             match_data: None,
             stdout_last: '\0',
@@ -3600,6 +3609,36 @@ impl ElispHost {
         match self.closure_env(v).flatten() {
             Some(head) => head.set(sym, val),
             None => false,
+        }
+    }
+
+    /// The symbol in the function cell of the symbol `v`, if it is an alias.
+    fn function_alias(&self, v: &Value) -> Option<Value> {
+        let Some(Obj::Symbol(s)) = self.obj(v) else {
+            return None;
+        };
+        let target = s.function.as_ref()?;
+        matches!(self.obj(target), Some(Obj::Symbol(_))).then(|| target.clone())
+    }
+
+    /// The name of the symbol in the car of `form`, if `form` is a cons with one.
+    fn car_name(&self, form: &Value) -> Option<String> {
+        match self.obj(form) {
+            Some(Obj::Cons(car, _)) => self.sym_name(car),
+            _ => None,
+        }
+    }
+
+    /// Give the freshly made closure `clo` the docstring `doc`.
+    pub fn set_closure_doc(&mut self, clo: &Value, doc: Value) {
+        let Value::Obj(id) = clo else { return };
+        if let Some(Obj::Closure { src, .. }) = self.arena.get_mut(*id as usize) {
+            let with_doc = |body: &[Value]| [std::slice::from_ref(&doc), body].concat();
+            *src = Rc::new(ClosureSrc {
+                arglist: src.arglist.clone(),
+                body: with_doc(&src.body),
+                raw_body: src.raw_body.as_deref().map(with_doc),
+            });
         }
     }
 
@@ -8229,11 +8268,14 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                 return out;
             }
             // The macro-expansion functions run macro expanders (re-entrant).
-            "macroexpand-1" => {
+            "macroexpand-1" | "--macroexpand-1--" => {
                 let form = args
                     .first()
                     .ok_or_else(|| intrinsic_wrong_nargs(f, args.len()))?;
                 let env = args.get(1).cloned().unwrap_or(Value::Undef);
+                if name == "macroexpand-1" && has_symbol_macros(&env) {
+                    return symbol_macroexpand_1(form, &env);
+                }
                 match env_expand(form, &env)? {
                     EnvHit::Expanded(e) => return Ok(e),
                     EnvHit::Shadowed => return Ok(form.clone()),
@@ -8253,6 +8295,15 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                     .ok_or_else(|| intrinsic_wrong_nargs(f, args.len()))?
                     .clone();
                 let env = args.get(1).cloned().unwrap_or(Value::Undef);
+                if has_symbol_macros(&env) {
+                    loop {
+                        let next = symbol_macroexpand_1(&f, &env)?;
+                        if with_host(|h| h.values_eq(&next, &f)) {
+                            return Ok(f);
+                        }
+                        f = next;
+                    }
+                }
                 loop {
                     match env_expand(&f, &env)? {
                         EnvHit::Expanded(e) => {
@@ -8295,6 +8346,7 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
             "--catch--" => return intrinsic_catch(args),
             "--unwind--" => return intrinsic_unwind(args),
             "--condition-case--" => return intrinsic_condition_case(args),
+            "handler-bind-1" => return intrinsic_handler_bind(f, args),
             // AOP pattern-intercept proceed protocol (elisprs extension). Runs the
             // original command from inside an `around` advice — re-entrant, so it
             // lives here (outside any host borrow), like the other intrinsics.
@@ -8725,6 +8777,77 @@ pub(crate) fn env_expand(form: &Value, env: &Value) -> Result<EnvHit, String> {
     }
 }
 
+/// macroexp.el's rewrite of `(funcall #'NAME ARGS...)` to `(NAME ARGS...)`, which
+/// lets the compiler macro of NAME see the call. A special form or a macro is
+/// left for `funcall` to refuse (bug#46636).
+fn direct_call(form: &Value) -> Option<Value> {
+    with_host(|h| {
+        if h.car_name(form)? != "funcall" {
+            return None;
+        }
+        let Some(Obj::Cons(_, rest)) = h.obj(form) else {
+            return None;
+        };
+        let Some(Obj::Cons(function, args)) = h.obj(rest) else {
+            return None;
+        };
+        let (function, args) = (function.clone(), args.clone());
+        if h.car_name(&function)? != "function" {
+            return None;
+        }
+        let name = h.list_vec(&function)?.get(1)?.clone();
+        let special = crate::builtins::is_special_form(&h.sym_name(&name)?);
+        let is_macro = crate::builtins::macrop(h, std::slice::from_ref(&name));
+        let is_macro = is_macro.is_ok_and(|v| !matches!(v, Value::Undef));
+        (!special && !is_macro).then(|| h.cons(name, args))
+    })
+}
+
+/// FORM with its head replaced by the special form it is an alias of, as
+/// `eval_sub` finds it through `indirect_function`: after
+/// `(defalias 'cl-locally #'progn)`, `(cl-locally 1 2)` is `(progn 1 2)`.
+fn resolve_special_form_alias(form: &Value) -> Option<Value> {
+    with_host(|h| {
+        let Some(Obj::Cons(head, rest)) = h.obj(form) else {
+            return None;
+        };
+        let (mut target, rest) = (h.function_alias(head)?, rest.clone());
+        // `defalias` refuses a cycle, so the chain ends.
+        while let Some(next) = h.function_alias(&target) {
+            target = next;
+        }
+        let special = h
+            .sym_name(&target)
+            .is_some_and(|n| crate::builtins::is_special_form(&n));
+        special.then(|| h.cons(target, rest))
+    })
+}
+
+/// Whether ENV carries the symbol macros of an enclosing `cl-symbol-macrolet`.
+fn has_symbol_macros(env: &Value) -> bool {
+    with_host(|h| {
+        h.list_vec(env).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| h.car_name(e).as_deref() == Some(":cl-symbol-macros"))
+        })
+    })
+}
+
+/// cl-macs.el advises `macroexpand-1` with `cl--sm-macroexpand-1` while it
+/// expands the body of a `cl-symbol-macrolet`. The expanders here do not go
+/// through the function cell the advice lands on, so they call it directly
+/// whenever the environment has symbol macros.
+fn symbol_macroexpand_1(form: &Value, env: &Value) -> Result<Value, String> {
+    let (expander, plain) = with_host(|h| {
+        (
+            h.intern("cl--sm-macroexpand-1"),
+            h.intern("--macroexpand-1--"),
+        )
+    });
+    call_function(&expander, &[plain, form.clone(), env.clone()])
+}
+
 /// One step of macro expansion: if `form` is `(macro-name . arg-forms)`, run the
 /// macro on the *unevaluated* arg forms and return the expansion. Else `None`.
 pub fn macroexpand_1(form: &Value) -> Result<Option<Value>, String> {
@@ -9089,7 +9212,26 @@ fn is_condless_when(form: &Value) -> bool {
 
 fn macroexpand_all_impl(form: &Value, walk: Walk, env: &Value) -> Result<Value, String> {
     let mut f = form.clone();
+    let symbol_macros = has_symbol_macros(env);
     loop {
+        if let Some(e) = resolve_special_form_alias(&f) {
+            f = e;
+        }
+        if symbol_macros {
+            // The `lambda` macro: its variables hide symbol macros only in the
+            // `#'(lambda ...)` it expands to.
+            if with_host(|h| h.car_name(&f).as_deref() == Some("lambda")) {
+                f = with_host(|h| {
+                    let function = h.intern("function");
+                    h.list_from(vec![function, f.clone()])
+                });
+            }
+            let e = symbol_macroexpand_1(&f, env)?;
+            if !with_host(|h| h.values_eq(&e, &f)) {
+                f = e;
+                continue;
+            }
+        }
         match env_expand(&f, env)? {
             EnvHit::Expanded(e) => {
                 let same = with_host(|h| h.values_eq(&e, &f));
@@ -9127,6 +9269,10 @@ fn macroexpand_all_impl(form: &Value, walk: Walk, env: &Value) -> Result<Value, 
             }
         }
         if walk != Walk::Eval {
+            if let Some(e) = direct_call(&f) {
+                f = e;
+                continue;
+            }
             if let Some(e) = apply_compiler_macro(&f)? {
                 f = e;
                 continue;
@@ -9629,9 +9775,12 @@ fn intrinsic_unwind(args: &[Value]) -> Result<Value, String> {
     let body = args.first().cloned().unwrap_or(Value::Undef);
     let cleanup = args.get(1).cloned().unwrap_or(Value::Undef);
     let r = call_function(&body, &[]);
-    let saved = with_host(|h| h.pending_throw.take());
+    let (saved, signaled) = with_host(|h| (h.pending_throw.take(), h.signaled.take()));
     let cleanup_r = call_function(&cleanup, &[]);
     with_host(|h| {
+        if cleanup_r.is_ok() {
+            h.signaled = signaled;
+        }
         if h.pending_throw.is_none() {
             h.pending_throw = saved;
         }
@@ -9646,6 +9795,164 @@ fn intrinsic_unwind(args: &[Value]) -> Result<Value, String> {
     r
 }
 
+/// The condition symbol of the error `e` and its `error-conditions` chain
+/// (itself and its parents, via `define-error`).
+fn signal_conditions(e: &str) -> (String, Vec<String>) {
+    // Prefer the structured error object's symbol over the message string.
+    let esym: String = with_host(|h| {
+        let obj = h
+            .pending_error
+            .as_ref()
+            .filter(|(m, _)| m == e)
+            .map(|(_, eo)| eo.clone())?;
+        match h.obj(&obj) {
+            Some(Obj::Cons(car, _)) => {
+                let car = car.clone();
+                h.sym_name(&car)
+            }
+            _ => None,
+        }
+    })
+    .unwrap_or_else(|| e.split(':').next().unwrap_or("error").trim().to_string());
+    // The signaled symbol's `error-conditions` (itself + parents, via
+    // define-error); a handler matches any condition on this chain.
+    let getfn = with_host(|h| h.intern("get"));
+    let symv = with_host(|h| h.intern(&esym));
+    let propv = with_host(|h| h.intern("error-conditions"));
+    let mut signal_conditions: Vec<String> = call_function(&getfn, &[symv, propv])
+        .ok()
+        .and_then(|v| with_host(|h| h.list_vec(&v)))
+        .map(|items| with_host(|h| items.iter().filter_map(|x| h.sym_name(x)).collect()))
+        .unwrap_or_default();
+    // `overflow-error`/`range-error` are signalled by float-rounding subrs
+    // but their `define-error` chain lives in the elisp prelude, which may
+    // not register them; supply Emacs's fixed parent chain so an
+    // `arith-error`/`range-error` handler still catches an overflow.
+    if signal_conditions.is_empty() {
+        let chain: &[&str] = match esym.as_str() {
+            "overflow-error" => &["overflow-error", "range-error", "arith-error", "error"],
+            "range-error" => &["range-error", "arith-error", "error"],
+            _ => &[],
+        };
+        signal_conditions = chain.iter().map(|s| s.to_string()).collect();
+    }
+    (esym, signal_conditions)
+}
+
+/// Whether a handler's CONDITIONS -- a symbol or a list of symbols -- name the
+/// signaled condition, one of its parents, or `t`.
+fn condition_matches(conditions: &Value, esym: &str, chain: &[String]) -> bool {
+    let conds: Vec<String> = with_host(|h| match h.sym_name(conditions) {
+        Some(name) => vec![name],
+        None => h
+            .list_vec(conditions)
+            .map(|items| items.iter().filter_map(|x| h.sym_name(x)).collect())
+            .unwrap_or_default(),
+    });
+    // An `error' handler is NOT a catch-all: it matches only signals whose
+    // `error-conditions' chain contains `error'. `quit' is the case that proves
+    // it -- data.c seeds it with conditions (quit), so `(condition-case nil
+    // (signal 'quit nil) (error 'c) (t 'top))' answers `top' in Emacs. Only `t'
+    // is the real catch-all.
+    //
+    // When the chain is empty the signal came from an internal Rust error string
+    // with no `define-error' registration; those are all ordinary errors, so
+    // `error' still matches them.
+    conds
+        .iter()
+        .any(|c| c == "t" || c == esym || chain.contains(c) || (c == "error" && chain.is_empty()))
+}
+
+/// One entry of the handler stack eval.c keeps in `handlerlist`.
+#[derive(Clone)]
+pub(crate) enum HandlerFrame {
+    /// `handler-bind-1`: `(CONDITIONS, HANDLER)` pairs, called at signal time.
+    Bind(Vec<(Value, Value)>),
+    /// `condition-case`: the CONDITIONS it catches. It ends the search for a
+    /// handler, so an outer `handler-bind` does not see what it catches.
+    Case(Vec<Value>),
+}
+
+/// eval.c `signal_or_quit`: run the `handler-bind` handlers for the error `e`
+/// before anything unwinds, innermost first, stopping at a `condition-case`
+/// that catches it. A handler runs with its own frame and the ones inside it
+/// muted. Returns `e`, or what a handler signalled or threw instead.
+fn run_signal_handlers(e: String) -> String {
+    let frames = with_host(|h| {
+        let idle = h.pending_throw.is_some()
+            || h.signaled.as_ref() == Some(&e)
+            || !h
+                .handlers
+                .iter()
+                .any(|f| matches!(f, HandlerFrame::Bind(_)));
+        (!idle).then(|| h.handlers.clone())
+    });
+    let Some(frames) = frames else { return e };
+    let (esym, chain) = signal_conditions(&e);
+    let object = with_host(|h| {
+        let object = h
+            .take_pending_error(&e)
+            .unwrap_or_else(|| h.make_error_object(&e));
+        h.set_pending_error(&e, object.clone());
+        object
+    });
+    'search: for (depth, frame) in frames.iter().enumerate().rev() {
+        match frame {
+            HandlerFrame::Case(conditions) => {
+                if conditions
+                    .iter()
+                    .any(|c| condition_matches(c, &esym, &chain))
+                {
+                    break 'search;
+                }
+            }
+            HandlerFrame::Bind(handlers) => {
+                for (conditions, handler) in handlers {
+                    if !condition_matches(conditions, &esym, &chain) {
+                        continue;
+                    }
+                    with_host(|h| {
+                        h.handlers.truncate(depth);
+                        h.signaled = None;
+                    });
+                    let result = call_function(handler, std::slice::from_ref(&object));
+                    with_host(|h| h.handlers = frames.clone());
+                    if let Err(replacement) = result {
+                        return replacement;
+                    }
+                }
+            }
+        }
+    }
+    with_host(|h| {
+        h.set_pending_error(&e, object);
+        h.signaled = Some(e.clone());
+    });
+    e
+}
+
+/// eval.c `Fhandler_bind_1`: `(handler-bind-1 BODYFUN [CONDITIONS HANDLER]...)`.
+fn intrinsic_handler_bind(f: &Value, args: &[Value]) -> Result<Value, String> {
+    let (body, pairs) = args
+        .split_first()
+        .ok_or_else(|| intrinsic_wrong_nargs(f, 0))?;
+    if pairs.len() % 2 != 0 {
+        return Err("error: Trailing CONDITIONS without HANDLER in `handler-bind`".to_string());
+    }
+    let pairs: Vec<(Value, Value)> = pairs
+        .chunks(2)
+        .filter(|p| el_truthy(&p[0]))
+        .map(|p| (p[0].clone(), p[1].clone()))
+        .collect();
+    let depth = with_host(|h| {
+        h.handlers.push(HandlerFrame::Bind(pairs));
+        h.handlers.len() - 1
+    });
+    let result = call_function(body, &[]);
+    with_host(|h| h.handlers.truncate(depth));
+    result
+}
+
 /// `(condition-case VAR BODY-THUNK HANDLERS)` where HANDLERS is a list of
 /// `(CONDITION HANDLER-THUNK)`. Catches *errors* (not throws); binds VAR to the
 /// error object while the matching handler runs.
@@ -9654,8 +9961,24 @@ fn intrinsic_condition_case(args: &[Value]) -> Result<Value, String> {
     let body = args.get(1).cloned().unwrap_or(Value::Undef);
     let handlers = args.get(2).cloned().unwrap_or(Value::Undef);
     // Running the body forward: any leftover error object is stale.
-    with_host(|h| h.pending_error = None);
-    match call_function(&body, &[]) {
+    // The conditions caught here end a `handler-bind` search (`run_signal_handlers`).
+    let depth = with_host(|h| {
+        h.pending_error = None;
+        let depth = h.handlers.len();
+        if depth > 0 {
+            let caught = h
+                .list_vec(&handlers)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|p| h.list_vec(p)?.first().cloned())
+                .collect();
+            h.handlers.push(HandlerFrame::Case(caught));
+        }
+        depth
+    });
+    let outcome = call_function(&body, &[]);
+    with_host(|h| h.handlers.truncate(depth));
+    match outcome {
         Ok(v) => {
             // A `(:success BODY…)` handler runs on normal return, with VAR bound
             // to the body's value.
@@ -9686,79 +10009,16 @@ fn intrinsic_condition_case(args: &[Value]) -> Result<Value, String> {
             if with_host(|h| h.pending_throw.is_some()) {
                 return Err(e);
             }
-            // Prefer the structured error object's symbol over the message string.
-            let esym: String = with_host(|h| {
-                let obj = h
-                    .pending_error
-                    .as_ref()
-                    .filter(|(m, _)| *m == e)
-                    .map(|(_, eo)| eo.clone())?;
-                match h.obj(&obj) {
-                    Some(Obj::Cons(car, _)) => {
-                        let car = car.clone();
-                        h.sym_name(&car)
-                    }
-                    _ => None,
-                }
-            })
-            .unwrap_or_else(|| e.split(':').next().unwrap_or("error").trim().to_string());
+            let (esym, signal_conditions) = signal_conditions(&e);
             let hlist = with_host(|h| h.list_vec(&handlers)).unwrap_or_default();
-            // The signaled symbol's `error-conditions` (itself + parents, via
-            // define-error); a handler matches any condition on this chain.
-            let getfn = with_host(|h| h.intern("get"));
-            let symv = with_host(|h| h.intern(&esym));
-            let propv = with_host(|h| h.intern("error-conditions"));
-            let mut signal_conditions: Vec<String> = call_function(&getfn, &[symv, propv])
-                .ok()
-                .and_then(|v| with_host(|h| h.list_vec(&v)))
-                .map(|items| with_host(|h| items.iter().filter_map(|x| h.sym_name(x)).collect()))
-                .unwrap_or_default();
-            // `overflow-error`/`range-error` are signalled by float-rounding subrs
-            // but their `define-error` chain lives in the elisp prelude, which may
-            // not register them; supply Emacs's fixed parent chain so an
-            // `arith-error`/`range-error` handler still catches an overflow.
-            if signal_conditions.is_empty() {
-                let chain: &[&str] = match esym.as_str() {
-                    "overflow-error" => &["overflow-error", "range-error", "arith-error", "error"],
-                    "range-error" => &["range-error", "arith-error", "error"],
-                    _ => &[],
-                };
-                signal_conditions = chain.iter().map(|s| s.to_string()).collect();
-            }
             for hp in hlist {
                 let parts = with_host(|h| h.list_vec(&hp)).unwrap_or_default();
                 if parts.len() < 2 {
                     continue;
                 }
-                // A handler condition is a symbol or a list of symbols; it matches
-                // if any names `error`/`t`, the signaled condition, or a parent of
-                // it (per the signal's error-conditions chain).
-                let conds: Vec<String> = with_host(|h| match h.sym_name(&parts[0]) {
-                    Some(name) => vec![name],
-                    None => h
-                        .list_vec(&parts[0])
-                        .map(|items| items.iter().filter_map(|x| h.sym_name(x)).collect())
-                        .unwrap_or_default(),
-                });
-                // An `error' handler is NOT a catch-all: it matches only signals
-                // whose `error-conditions' chain actually contains `error'. `quit'
-                // is the case that proves it — data.c seeds it with conditions
-                // (quit), so `(condition-case nil (signal 'quit nil) (error 'c)
-                // (t 'top))' answers `top' in Emacs. Treating `error' as
-                // unconditional answered `c'. Only `t' is the real catch-all.
-                //
-                // When the chain is empty the signal came from an internal Rust
-                // error string with no `define-error' registration; those are all
-                // ordinary errors, so `error' still matches them.
-                let derives_from_error =
-                    signal_conditions.is_empty() || signal_conditions.iter().any(|c| c == "error");
-                if conds.iter().any(|c| {
-                    (c == "error" && derives_from_error)
-                        || c == "t"
-                        || *c == esym
-                        || signal_conditions.contains(c)
-                }) {
+                if condition_matches(&parts[0], &esym, &signal_conditions) {
                     let depth = with_host(|h| {
+                        h.signaled = None;
                         let d = h.specdepth();
                         if matches!(h.obj(&var), Some(Obj::Symbol(_))) {
                             // Bind to the real (SYMBOL . DATA) object when we have
@@ -10244,12 +10504,12 @@ fn configure_vm(vm: &mut VM) {
 /// Read a finished VM's outcome as an elisp result.
 fn vm_outcome(vm: &VM, outcome: VMResult) -> Result<Value, String> {
     if let Some(e) = with_host(|h| h.take_error()) {
-        return Err(e);
+        return Err(run_signal_handlers(e));
     }
     match outcome {
         VMResult::Ok(v) => Ok(v),
         VMResult::Halted => Ok(vm.stack.last().cloned().unwrap_or(Value::Undef)),
-        VMResult::Error(e) => Err(e),
+        VMResult::Error(e) => Err(run_signal_handlers(e)),
     }
 }
 

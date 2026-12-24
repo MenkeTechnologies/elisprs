@@ -736,6 +736,15 @@ fn eval_lambda_raw(h: &mut ElispHost, form: &Value) -> Option<Vec<Value>> {
     }
 }
 
+/// eval.c `Ffunction`: a lambda body that starts with `(:documentation FORM)`
+/// has FORM evaluated when the closure is made, and its value is the
+/// docstring. Answers FORM and the body forms after it.
+fn documentation_form(h: &mut ElispHost, body: &[Value]) -> Option<(Value, Vec<Value>)> {
+    let first = h.list_vec(body.first()?)?;
+    (first.len() >= 2 && h.sym_name(&first[0]).as_deref() == Some(":documentation"))
+        .then(|| (first[1].clone(), body[1..].to_vec()))
+}
+
 fn compile_lambda(
     h: &mut ElispHost,
     b: &mut ChunkBuilder,
@@ -743,6 +752,13 @@ fn compile_lambda(
     is_macro: bool,
     raw_body: Option<Vec<Value>>,
 ) -> Result<(), String> {
+    if let Some((doc_form, rest)) = documentation_form(h, elems.get(2..).unwrap_or(&[])) {
+        let mut plain = vec![h.intern("lambda"), elems[1].clone()];
+        plain.extend(rest);
+        let closure = h.list_from(plain);
+        let form = call_of(h, "--closure-doc--", vec![doc_form, closure]);
+        return compile_form(h, b, &form);
+    }
     let arglist = elems.get(1).cloned().unwrap_or(Value::Undef);
     let params = h.parse_params(&arglist)?;
     let body = compile_body_chunk(h, elems.get(2..).unwrap_or(&[]))?;
@@ -779,6 +795,18 @@ fn compile_defun(
     let name = elems.get(1).cloned().ok_or("defun: missing name")?;
     if !matches!(h.obj(&name), Some(Obj::Symbol(_))) {
         return Err("defun: name must be a symbol".to_string());
+    }
+    if !is_macro {
+        if let Some(rest) = elems.get(3..) {
+            if documentation_form(h, rest).is_some() {
+                let mut lam = vec![h.intern("lambda"), elems[2].clone()];
+                lam.extend_from_slice(rest);
+                let lam = h.list_from(lam);
+                let qname = quote_of(h, name);
+                let form = call_of(h, "defalias", vec![qname, lam]);
+                return compile_form(h, b, &form);
+            }
+        }
     }
     let arglist = elems.get(2).cloned().unwrap_or(Value::Undef);
     let params = h.parse_params(&arglist)?;

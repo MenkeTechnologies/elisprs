@@ -369,11 +369,16 @@ fn pcase_non_backquote_subset() {
     // Literal dispatch with a wildcard fallthrough.
     assert_eq!(eval("(pcase 2 (1 'one) (2 'two) (_ 'other))"), "two");
     assert_eq!(eval("(pcase 99 (1 'a) (2 'b))"), "nil"); // no clause matches → nil
-                                                         // A bare symbol binds the value; nil/t/keywords stay literals.
+                                                         // A bare symbol binds the value; keywords stay literals, `t`
+                                                         // matches anything and a bare `nil` is no pattern.
     assert_eq!(eval("(pcase 42 (x (list 'got x)))"), "(got 42)");
     assert_eq!(
-        eval("(list (pcase :k (:k 'kw)) (pcase nil (nil 'n)) (pcase t (t 'tt)))"),
+        eval("(list (pcase :k (:k 'kw)) (pcase nil ('nil 'n)) (pcase t (t 'tt)))"),
         "(kw n tt)"
+    );
+    assert_eq!(
+        eval("(condition-case e (eval '(pcase nil (nil 'n)) t) (error e))"),
+        "(error \"Unknown pattern ‘nil’\")"
     );
     // 'X / (quote X) match literally.
     assert_eq!(eval("(pcase 'foo ('bar 1) ('foo 2) (_ 3))"), "2");
@@ -1960,8 +1965,13 @@ fn cl_defstruct_boa_constructor() {
     );
     // &rest, plus a BOA and a keyword constructor coexisting.
     assert_eq!(
-        eval("(progn (cl-defstruct (v7 (:constructor nv7 (&rest xs)) (:constructor mk-v7)) xs) (list (v7-xs (nv7 1 2 3)) (v7-xs (mk-v7 :xs '(9)))))"),
+        eval("(progn (cl-defstruct (v7 (:constructor nv7 (&rest xs)) (:constructor mk-v7)) xs) (list (v7-xs (funcall 'nv7 1 2 3)) (v7-xs (mk-v7 :xs '(9)))))"),
         "((1 2 3) (9))"
+    );
+    // A direct call inlines the `cl-defsubst`, which passes `&rest` as a form.
+    assert_eq!(
+        eval("(progn (cl-defstruct (v7 (:constructor nv7 (&rest xs))) xs) (condition-case e (nv7 1 2 3) (error e)))"),
+        "(invalid-function 1)"
     );
     // (:constructor nil) suppresses the default; another constructor still works.
     assert_eq!(

@@ -1420,24 +1420,38 @@ fn byte_compiled_functions_report_their_arity_template() {
     // A real C subr is unaffected: `eval_sub` names the symbol the caller wrote,
     // and `Ffuncall` names the object it resolved.
     assert_eq!(err("(car)"), "(wrong-number-of-arguments car 0)");
+    // (`macroexpand-all` makes `(funcall #'F)` the call `(F)` first.)
     assert_eq!(
-        err("(funcall #'car)"),
+        err("(funcall 'car)"),
         "(wrong-number-of-arguments #<subr car> 0)"
     );
+    assert_eq!(err("(funcall #'car)"), "(wrong-number-of-arguments car 0)");
     // …and so are the re-entrant intrinsics, which are dispatched by name above
     // the ordinary subr arity gate and used to lose the argument count entirely.
     assert_eq!(err("(eval)"), "(wrong-number-of-arguments eval 0)");
     assert_eq!(
-        err("(funcall #'eval)"),
+        err("(funcall 'eval)"),
         "(wrong-number-of-arguments #<subr eval> 0)"
     );
     assert_eq!(
-        err("(funcall #'mapcar)"),
+        err("(funcall #'eval)"),
+        "(wrong-number-of-arguments eval 0)"
+    );
+    assert_eq!(
+        err("(funcall 'mapcar)"),
         "(wrong-number-of-arguments #<subr mapcar> 0)"
     );
     assert_eq!(
-        err("(funcall #'load)"),
+        err("(funcall #'mapcar)"),
+        "(wrong-number-of-arguments mapcar 0)"
+    );
+    assert_eq!(
+        err("(funcall 'load)"),
         "(wrong-number-of-arguments #<subr load> 0)"
+    );
+    assert_eq!(
+        err("(funcall #'load)"),
+        "(wrong-number-of-arguments load 0)"
     );
     // An interpreted closure still names itself.
     assert_eq!(
@@ -1676,10 +1690,12 @@ fn elt_is_a_subr_and_delegates_like_felt() {
     // function object is the thing being called.
     assert_eq!(e("(elt)"), "(wrong-number-of-arguments elt 0)");
     assert_eq!(e("(elt '(1 2))"), "(wrong-number-of-arguments elt 1)");
+    // (`macroexpand-all` makes `(funcall #'F)` the call `(F)` first.)
     assert_eq!(
-        e("(funcall #'elt)"),
+        e("(funcall 'elt)"),
         "(wrong-number-of-arguments #<subr elt> 0)"
     );
+    assert_eq!(e("(funcall #'elt)"), "(wrong-number-of-arguments elt 0)");
     assert_eq!(
         e("(apply #'elt nil)"),
         "(wrong-number-of-arguments #<subr elt> 0)"

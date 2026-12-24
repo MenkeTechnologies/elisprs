@@ -5900,12 +5900,16 @@ fn sxhash_eql_fn(h: &mut ElispHost, a: &[Value]) -> R {
 
 /// `(type-of OBJECT)` — the symbol naming OBJECT's primitive type.
 fn type_of(h: &mut ElispHost, a: &[Value]) -> R {
-    // A record (including every cl-defstruct instance) reports its slot 0 verbatim
-    // — the type symbol for a normal record — matching Emacs's `Ftype_of`.
+    // data.c `Ftype_of`: a record reports its slot 0 (the type symbol of a
+    // struct), or, when that is itself a record -- an EIEIO object holds its
+    // class there -- slot 1 of it, the class name.
     if let Some(Obj::Record(items)) = h.obj(&a[0]) {
         let slot0 = items.first().cloned();
         return match slot0 {
-            Some(t) => Ok(t),
+            Some(t) => match h.obj(&t) {
+                Some(Obj::Record(class)) if class.len() > 1 => Ok(class[1].clone()),
+                _ => Ok(t),
+            },
             None => Ok(h.intern("record")),
         };
     }
@@ -6061,6 +6065,16 @@ fn oclosure_copy_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let args: Vec<Value> = a[2..].to_vec();
     h.oclosure_copy(&a[0], &args)
         .ok_or_else(|| "oclosure--copy: not an OClosure".to_string())
+}
+
+/// `(--closure-doc-- DOC CLOSURE)`: CLOSURE with the docstring DOC, for a lambda
+/// whose body starts with `(:documentation FORM)`. A DOC that is not a string
+/// leaves CLOSURE without one.
+fn closure_doc(h: &mut ElispHost, a: &[Value]) -> R {
+    if h.is_string(&a[0]) {
+        h.set_closure_doc(&a[1], a[0].clone());
+    }
+    Ok(a[1].clone())
 }
 
 /// alloc.c `Fmake_finalizer`: `CHECK_TYPE (FUNCTIONP (function), Qfunctionp,
@@ -6256,7 +6270,7 @@ const SPECIAL_FORMS: &[(&str, i64)] = &[
     ("while", 1),
 ];
 /// `(macrop OBJECT)` — non-nil if OBJECT is (or names) a macro.
-fn macrop(h: &mut ElispHost, a: &[Value]) -> R {
+pub(crate) fn macrop(h: &mut ElispHost, a: &[Value]) -> R {
     if matches!(
         h.resolve_function(&a[0]),
         Ok(Resolved::Closure { is_macro: true, .. })
@@ -12349,11 +12363,13 @@ pub fn install(h: &mut ElispHost) {
     s("assoc", 2, Some(3), intercepted_subr);
     s("mapconcat", 2, Some(3), intercepted_subr);
     s("maphash", 2, Some(2), intercepted_subr);
+    s("handler-bind-1", 1, None, intercepted_subr);
     s("mapatoms", 1, Some(2), intercepted_subr);
     s("load", 1, Some(5), intercepted_subr);
     s("eval", 1, Some(2), intercepted_subr);
     s("macroexpand", 1, Some(2), intercepted_subr);
     s("macroexpand-1", 1, Some(2), intercepted_subr);
+    s("--macroexpand-1--", 1, Some(2), intercepted_subr);
     s("macroexpand-all", 1, Some(2), intercepted_subr);
     s("sort", 1, None, intercepted_subr);
     s("identity", 1, Some(1), identity);
@@ -12819,6 +12835,7 @@ pub fn install(h: &mut ElispHost) {
     s("downcase", 1, Some(1), downcase_fn);
     s("upcase", 1, Some(1), upcase_fn);
     s("--char-titlecase--", 1, Some(1), char_titlecase);
+    s("--closure-doc--", 2, Some(2), closure_doc);
     s("type-of", 1, Some(1), type_of);
     s("recordp", 1, Some(1), recordp);
     s("closurep", 1, Some(1), closurep_fn);

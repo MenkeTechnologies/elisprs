@@ -97,7 +97,7 @@ fn run() -> ExitCode {
             eprintln!("elisp: -e requires an expression");
             return ExitCode::FAILURE;
         };
-        return match elisprs::eval_str(expr) {
+        return match elisprs::eval_command_line(expr) {
             Ok(v) => {
                 println!("{}", elisprs::print(&v, true));
                 ExitCode::SUCCESS

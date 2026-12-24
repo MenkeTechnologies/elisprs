@@ -3312,12 +3312,6 @@ The datum names START and END as GIVEN, which is why the walk cannot just let
 (defun cl-constantly (x) (lambda (&rest --ignore--) x))
 
 (defun string-chop-newline (s) (if (string-suffix-p "\n" s) (substring s 0 (- (length s) 1)) s))
-(defun pp-to-string (object) (concat (prin1-to-string object) "\n"))
-(defun pp (object &optional _stream) (princ (pp-to-string object)) nil)
-;; cl-print: elisprs has no special struct/closure rendering, so these fall back
-;; to the ordinary printer.
-(defun cl-prin1-to-string (object) (prin1-to-string object))
-(defun cl-prin1 (object &optional stream) (prin1 object stream))
 (defun subst-char-in-string (from to string &optional _inplace)
   (concat (mapcar (lambda (c) (if (eq c from) to c)) string)))
 (defun string-bytes (s)
@@ -6655,30 +6649,6 @@ Do nothing if HOOK does not currently contain FUNCTION."
             (kill-local-variable hook)
           (set hook hook-value))))))
 
-;; ---- pcase: structural `cond` (non-backquote subset) ----
-;; Supported patterns (compiled to tests + bindings at macroexpansion time):
-;;   _              wildcard — always matches
-;;   nil / t / :kw  self-quoting literals (matched with `equal`)
-;;   NUMBER STRING  self-quoting literals
-;;   SYMBOL         binds SYMBOL to the value (anything not a literal above)
-;;   'X / (quote X) literal X
-;;   (pred FN)      matches when (FN VALUE) is non-nil; (pred (FN ARGS...)) →
-;;                  (FN ARGS... VALUE), as in Emacs
-;;   (guard EXPR)   matches when EXPR — which can read earlier bindings — is non-nil
-;;   (and PAT...)   matches when every PAT matches (bindings accumulate)
-;;   (or PAT...)    matches when any PAT matches
-;;   `QPAT          pcase.el's backquote pattern: (Q1 . Q2) matches a cons,
-;;                  [Q...] a vector of that length, ,PAT matches PAT, and
-;;                  any other atom is compared with `equal'
-;; How `pred'/`app' call FN on the value: a lambda or symbol gets VAL as its one
-;; argument; a partial application (F ARGS…) appends VAL.
-;; pcase.el `pcase--funcall': `_' in a call form stands for the matched value.
-(defun pcase--apply (fn val)
-  (cond ((symbolp fn) (list fn val))
-        ((eq 'not (car-safe fn)) (list 'not (pcase--apply (car (cdr fn)) val)))
-        ((or (functionp fn) (not (consp fn))) (list 'funcall (list 'function fn) val))
-        ((memq '_ fn) (mapcar (lambda (x) (if (eq '_ x) val x)) fn))
-        (t (append fn (list val)))))
 (defconst regexp-unmatchable "\\`a\\`"
   "Standard regexp guaranteed not to match any string at all.")
 
@@ -6710,139 +6680,163 @@ per-buffer display model.  `string-pixel-width' and `char-width' read it.")
     (when (> col widest) (setq widest col))
     widest))
 
-(defun pcase--literal-p (pat)
-  (or (numberp pat) (stringp pat) (keywordp pat) (eq pat t) (null pat)))
+;; ---- pcase ----
+;; pcase.el's pattern language, compiled without its decision-tree optimizer:
+;; that optimizer costs more to run, interpreted, than the branches it saves.
+;; A pattern becomes a sequence of steps, run left to right, that `and' chains:
+;; a test yields non-nil to go on, and a step that captures a value `setq's a
+;; fresh variable and yields t. The pattern's own variables are bound from those
+;; only around code that names them (a `guard', a `pred' argument, the body), so
+;; an alternative of `or' that fails after capturing leaves nothing behind.
+
+;; The fresh variables of the `pcase' being compiled, and the ones among them
+;; that stand for a pattern variable, as (NAME . VARIABLE).
+(defvar pcase--temps nil)
+(defvar pcase--names nil)
+(defun pcase--temp (name)
+  (let ((v (make-symbol name)))
+    (setq pcase--temps (cons v pcase--temps))
+    v))
+(defun pcase--capture (var form)
+  (list 'progn (list 'setq var form) t))
+(defun pcase--mentions-p (sym form)
+  (let ((found nil))
+    (while (and (consp form) (not found))
+      (setq found (pcase--mentions-p sym (car form)))
+      (setq form (cdr form)))
+    (or found
+        (eq sym form)
+        (and (vectorp form)
+             (let ((i 0))
+               (while (and (< i (length form)) (not found))
+                 (setq found (pcase--mentions-p sym (aref form i)))
+                 (setq i (1+ i)))
+               found)))))
+;; BODY, a list of forms, as one form with the variables of ENV it names bound.
+(defun pcase--with-env (env body)
+  (let ((binds nil) (seen nil))
+    (while env
+      (let ((name (car (car env))))
+        (unless (memq name seen)
+          (setq seen (cons name seen))
+          (when (pcase--mentions-p name body)
+            (setq binds (cons (list name (cdr (car env))) binds)))))
+      (setq env (cdr env)))
+    (cond (binds (cons 'let (cons binds body)))
+          ((cdr body) (cons 'progn body))
+          (t (car body)))))
+;; pcase.el `pcase--funcall': how `pred' and `app' call FN on the value. A
+;; lambda or symbol gets VAL as its one argument; `_' in a call form stands for
+;; VAL, and a form without one takes it as its last argument.
+(defun pcase--funcall (fn val env)
+  (cond ((symbolp fn) (list fn val))
+        ((eq 'not (car-safe fn)) (list 'not (pcase--funcall (car (cdr fn)) val env)))
+        ((or (functionp fn) (not (consp fn)))
+         (list 'funcall (pcase--with-env env (list (list 'function fn))) val))
+        (t (let ((v (if (symbolp val) val (pcase--temp "x"))))
+             (setq fn (if (memq '_ fn)
+                          (mapcar (lambda (x) (if (eq '_ x) v x)) fn)
+                        (append fn (list v))))
+             (setq fn (pcase--with-env env (list fn)))
+             (if (eq v val) fn (list 'progn (list 'setq v val) fn))))))
+;; Compile PAT against VAL, a form without side effects, where ENV lists the
+;; pattern variables captured so far. Return (STEPS . ENV). With DESTRUCTURE,
+;; as in `pcase-let', the value is taken to match and nothing is tested.
+(defun pcase--compile (pat val env destructure)
+  (let ((head (car-safe pat)))
+    (cond
+     ((memq pat '(t _ pcase--dontcare)) (cons nil env))
+     ((or (keywordp pat) (integerp pat) (stringp pat))
+      (pcase--compile (list 'quote pat) val env destructure))
+     ((and pat (symbolp pat))
+      (let ((known (assq pat pcase--names)))
+        (unless known
+          (setq known (cons pat (pcase--temp (symbol-name pat))))
+          (setq pcase--names (cons known pcase--names)))
+        (cons (list (pcase--capture (cdr known) val)) (cons known env))))
+     ((not (consp pat)) (error "Unknown pattern `%S'" pat))
+     ((eq head 'quote)
+      (cons (unless destructure
+              (list (cond ((null (nth 1 pat)) (list 'null val))
+                          ((or (symbolp (nth 1 pat)) (fixnump (nth 1 pat)))
+                           (list 'eq val pat))
+                          (t (list 'equal val pat)))))
+            env))
+     ((eq head 'pred)
+      (cons (unless destructure (list (pcase--funcall (nth 1 pat) val env))) env))
+     ((eq head 'guard)
+      (cons (unless destructure (list (pcase--with-env env (list (nth 1 pat))))) env))
+     ((eq head 'app)
+      (let* ((tv (pcase--temp "x"))
+             (step (pcase--capture tv (pcase--funcall (nth 1 pat) val env)))
+             (r (pcase--compile (nth 2 pat) tv env destructure)))
+        (cons (cons step (car r)) (cdr r))))
+     ((eq head 'let)
+      (let* ((tv (pcase--temp "x"))
+             (step (pcase--capture tv (pcase--with-env env (list (nth 2 pat)))))
+             (r (pcase--compile (nth 1 pat) tv env destructure)))
+        (cons (cons step (car r)) (cdr r))))
+     ((eq head 'and)
+      (let ((steps nil))
+        (dolist (p (cdr pat))
+          (let ((r (pcase--compile p val env destructure)))
+            (setq steps (append steps (car r)))
+            (setq env (cdr r))))
+        (cons steps env)))
+     ;; Some alternative always has to be chosen, so the tests stay in even when
+     ;; destructuring.
+     ((eq head 'or)
+      (let ((alts nil) (all env))
+        (dolist (p (cdr pat))
+          (let ((r (pcase--compile p val env nil)))
+            (setq alts (cons (if (cdr (car r)) (cons 'and (car r))
+                               (if (car r) (car (car r)) t))
+                             alts))
+            (dolist (b (cdr r))
+              (unless (memq b all) (setq all (cons b all))))))
+        (cons (list (list 'progn (cons 'or (nreverse alts)))) all)))
+     ((eq head '\`) (pcase--compile-qpat (nth 1 pat) val env destructure))
+     ;; A `pcase-defmacro' pattern: compile its expansion.
+     ((and (symbolp head) (get head 'pcase-macroexpander))
+      (pcase--compile (apply (get head 'pcase-macroexpander) (cdr pat))
+                      val env destructure))
+     (t (error "Unknown %s pattern: %S" head pat)))))
 ;; pcase.el's `\`' pattern, as `pcase-defmacro \`' defines it: a cons is
 ;; (and (pred consp) (app car-safe `Q1) (app cdr-safe `Q2)), a vector
 ;; (and (pred vectorp) (app length LEN) (app (aref _ I) `QI)...), ,PAT is PAT,
-;; and a string, number or symbol is 'QPAT. The element readers are guarded,
-;; because `pcase--clause' establishes the binders before the tests run.
-(defun pcase--compile-qpat (qpat val)
+;; and a string, number or symbol is 'QPAT.
+(defun pcase--compile-qpat (qpat val env destructure)
   (cond
-   ((eq (car-safe qpat) '\,) (pcase--compile (car (cdr qpat)) val))
+   ((eq (car-safe qpat) '\,) (pcase--compile (nth 1 qpat) val env destructure))
    ((eq (car-safe qpat) '\,@) (error "Unsupported QPAT: %S" qpat))
-   ((vectorp qpat)
-    (let* ((len (length qpat))
-           (ok (list 'and (list 'vectorp val) (list '= (list 'length val) len)))
-           (tests (list (list 'vectorp val) (list 'equal (list 'length val) len)))
-           (binds nil)
-           (i 0))
-      (while (< i len)
-        (let ((r (pcase--compile-qpat (aref qpat i)
-                                      (list 'if ok (list 'aref val i)))))
-          (setq tests (append tests (car r)))
-          (setq binds (append binds (cdr r))))
+   ((or (vectorp qpat) (consp qpat))
+    (let ((steps nil) (i 0) (vec (vectorp qpat)))
+      (unless (or destructure (symbolp val))
+        (let ((tv (pcase--temp "x")))
+          (setq steps (list (pcase--capture tv val)))
+          (setq val tv)))
+      (unless destructure
+        (setq steps (append steps
+                            (if vec (list (list 'vectorp val)
+                                          (list 'eql (list 'length val) (length qpat)))
+                              (list (list 'consp val))))))
+      (dolist (r (if vec (append qpat nil) (list (car qpat) (cdr qpat))))
+        (setq r (pcase--compile-qpat r (cond (vec (list 'aref val i))
+                                             ((eq i 0) (list 'car-safe val))
+                                             (t (list 'cdr-safe val)))
+                                     env destructure))
+        (setq steps (append steps (car r)))
+        (setq env (cdr r))
         (setq i (1+ i)))
-      (cons tests binds)))
-   ((consp qpat)
-    (let ((cr (pcase--compile-qpat (car qpat) (list 'car-safe val)))
-          (cd (pcase--compile-qpat (cdr qpat) (list 'cdr-safe val))))
-      (cons (cons (list 'consp val) (append (car cr) (car cd)))
-            (append (cdr cr) (cdr cd)))))
+      (cons steps env)))
    ((or (stringp qpat) (numberp qpat) (symbolp qpat))
-    (pcase--compile (list 'quote qpat) val))
+    (pcase--compile (list 'quote qpat) val env destructure))
    (t (error "Unknown QPAT: %S" qpat))))
-(defun pcase--compile (pat val)
-  ;; Return (TESTS . BINDS): TESTS a list of boolean forms over VAL, BINDS a
-  ;; list of (SYM ACCESSOR) let*-bindings. In this subset every binder captures
-  ;; VAL whole, so accessors never car/cdr an atom.
-  (cond
-   ((eq pat '_) (cons nil nil))
-   ((pcase--literal-p pat) (cons (list (list 'equal val (list 'quote pat))) nil))
-   ((symbolp pat) (cons nil (list (list pat val))))
-   ((consp pat)
-    (let ((head (car pat)))
-      (cond
-       ((eq head 'quote) (cons (list (list 'equal val pat)) nil))
-       ((eq head 'pred) (cons (list (pcase--apply (car (cdr pat)) val)) nil))
-       ((eq head 'guard) (cons (list (car (cdr pat))) nil))
-       ;; `(cl-type TYPE)': route through `cl-typep', not through a
-       ;; symbol-to-predicate name mangle, so a COMPOUND specifier works --
-       ;; `(pcase 3 ((cl-type (integer 0 5)) 'in) (_ 'out))' is `in', where
-       ;; naming a predicate after `(integer 0 5)' was `wrong-type-argument
-       ;; symbolp'.
-       ((eq head 'cl-type)
-        (cons (list (list 'cl-typep val (list 'quote (car (cdr pat))))) nil))
-       ;; (app FN PAT): match PAT against (FN VAL).
-       ((eq head 'app)
-        (let* ((tv (make-symbol "app"))
-               (r (pcase--compile (nth 2 pat) tv)))
-          (cons (car r) (cons (list tv (pcase--apply (nth 1 pat) val)) (cdr r)))))
-       ;; (let PAT EXPR): match PAT against EXPR's value (EXPR ignores VAL).
-       ((eq head 'let)
-        (let* ((tv (make-symbol "let"))
-               (r (pcase--compile (nth 1 pat) tv)))
-          (cons (car r) (cons (list tv (nth 2 pat)) (cdr r)))))
-       ((eq head 'and)
-        (let ((tests nil) (binds nil))
-          (dolist (p (cdr pat))
-            (let ((r (pcase--compile p val)))
-              (setq tests (append tests (car r)))
-              (setq binds (append binds (cdr r)))))
-          (cons tests binds)))
-       ((eq head 'or)
-        (let ((alts nil) (binds nil))
-          (dolist (p (cdr pat))
-            (let ((r (pcase--compile p val)))
-              (setq alts (append alts (list (cons 'and (car r)))))
-              (setq binds (append binds (cdr r)))))
-          (cons (list (cons 'or alts)) binds)))
-       ((eq head '\`) (pcase--compile-qpat (car (cdr pat)) val))
-       ;; (map KEY...): map.el's pattern. An element is a bare SYMBOL (bound to
-       ;; the value at 'SYMBOL), a KEYWORD :k (binding k to the value at :k), or
-       ;; a (KEY VAR [DEFAULT]) list whose KEY and DEFAULT are *evaluated*
-       ;; forms. `map-elt' signals for anything that is not a map, and
-       ;; `pcase--clause' establishes the binders before the tests run, so each
-       ;; lookup is guarded by the same `mapp' the pattern tests.
-       ((eq head 'map)
-        (let ((tests (list (list 'mapp val))) (binds nil))
-          (dolist (elt (cdr pat))
-            (setq binds
-                  (append binds
-                          (list (cond
-                                 ((consp elt)
-                                  (list (nth 1 elt)
-                                        (list 'if (list 'mapp val)
-                                              (list 'map-elt val (nth 0 elt) (nth 2 elt)))))
-                                 ((keywordp elt)
-                                  (list (intern (substring (symbol-name elt) 1))
-                                        (list 'if (list 'mapp val)
-                                              (list 'map-elt val elt))))
-                                 (t (list elt
-                                          (list 'if (list 'mapp val)
-                                                (list 'map-elt val (list 'quote elt))))))))))
-          (cons tests binds)))
-       ;; (cl-struct TYPE SLOT...): cl-lib's pattern. A SLOT is a bare name
-       ;; (bound to itself) or (SLOT VAR). The slot reads are guarded by the
-       ;; type test, because `pcase--clause' establishes the binders around the
-       ;; tests and `cl-struct-slot-value' signals on the wrong type -- a
-       ;; non-matching value has to FAIL the clause, not error out of it.
-       ((eq head 'cl-struct)
-        (let* ((type (nth 1 pat))
-               (typed (list 'cl-typep val (list 'quote type)))
-               (tests (list typed))
-               (binds nil))
-          (dolist (slot (cddr pat))
-            (let ((name (if (consp slot) (car slot) slot))
-                  (var (if (consp slot) (nth 1 slot) slot)))
-              (setq binds
-                    (append binds
-                            (list (list var
-                                        (list 'if typed
-                                              (list 'cl-struct-slot-value
-                                                    (list 'quote type)
-                                                    (list 'quote name)
-                                                    val))))))))
-          (cons tests binds)))
-       ;; seq.el's `(pcase-defmacro seq (&rest patterns))': `(and (pred seqp)
-       ;; (app (seq--elt-safe _ I) PI)...)', the bindings in reverse order.
-       ((eq head 'seq)
-        (pcase--compile `(and (pred seqp) ,@(seq--make-pcase-bindings (cdr pat))) val))
-       ;; A `pcase-defmacro' pattern: expand it and compile the expansion.
-       ((and (symbolp head) (get head 'pcase-macroexpander))
-        (pcase--compile (apply (get head 'pcase-macroexpander) (cdr pat)) val))
-       (t (error "pcase: unsupported pattern %S" pat)))))
-   (t (error "pcase: unsupported pattern %S" pat))))
+(defmacro pcase--flip (fun arg1 arg2)
+  "Helper function, used internally to avoid (funcall (lambda ...) ...)."
+  (declare (debug (sexp body)) (obsolete _ "30.1"))
+  `(,fun ,arg2 ,arg1))
+
 ;; pcase.el `pcase-defmacro': define the expander function NAME--pcase-macroexpander
 ;; and record it on NAME's `pcase-macroexpander' property.
 (defmacro pcase-defmacro (name args &rest body)
@@ -6851,38 +6845,58 @@ per-buffer display model.  `string-pixel-width' and `char-width' read it.")
           (cons 'defun (cons fsym (cons args body)))
           (list 'define-symbol-prop (list 'quote name) ''pcase-macroexpander
                 (list 'function fsym)))))
-(defun pcase--clause (clause)
-  ;; Build one `cond' clause (TEST BODY) from a pcase clause (PATTERN BODY...).
-  ;; Bindings wrap BOTH the test and the body via `let*' so a `guard' in TEST
-  ;; sees the binders. This `cond' shape (like `cl-case') expands cleanly when
-  ;; nested in a macro-produced `defun' (e.g. an ERT `should'); a `catch'/`throw'
-  ;; shape does not — it miscompiles to a "void variable" error there.
-  (let* ((r (pcase--compile (car clause) '--pcase-v--))
-         (tests (car r))
-         (binds (cdr r))
-         (conj (if tests (cons 'and tests) t))
-         (test (if binds (list 'let* binds conj) conj))
-         (body (cons 'progn (cdr clause))))
-    (list test (if binds (list 'let* binds body) body))))
-(defmacro pcase (expr &rest clauses)
-  `(let ((--pcase-v-- ,expr))
-     (cond ,@(mapcar (function pcase--clause) clauses))))
-(defmacro pcase-exhaustive (expr &rest clauses)
-  ;; Like pcase, but error if no clause matches.
-  `(let ((--pcase-v-- ,expr))
-     (cond ,@(mapcar (function pcase--clause) clauses)
-           (t (error "No clause matching `%S'" --pcase-v--)))))
+;; The patterns cl-macs.el and map.el define, for the prelude forms before them.
+(pcase-defmacro cl-type (type)
+  `(pred (cl-typep _ ',type)))
+(pcase-defmacro seq (&rest patterns)
+  `(and (pred seqp) ,@(seq--make-pcase-bindings patterns)))
+(defun pcase--expand (exp clauses default)
+  ;; The fresh variables are bound around the whole `cond', each clause a plain
+  ;; (TEST BODY): this shape expands cleanly when nested in a macro-produced
+  ;; `defun' (e.g. an ERT `should').
+  (let* ((pcase--temps nil)
+         (val (make-symbol "val"))
+         (conds (mapcar
+                 (lambda (clause)
+                   (let* ((pcase--names nil)
+                          (r (pcase--compile (car clause) val nil nil)))
+                     (list (cond ((null (car r)) t)
+                                 ((cdr (car r)) (cons 'and (car r)))
+                                 (t (car (car r))))
+                           (pcase--with-env (cdr r) (or (cdr clause) '(nil))))))
+                 clauses))
+         (form (cons 'cond (append conds default)))
+         (binds (cons (list val exp) (nreverse pcase--temps))))
+    (list 'let binds form)))
+(defmacro pcase (exp &rest cases)
+  (declare (indent 1))
+  (pcase--expand exp cases nil))
+(defmacro pcase-exhaustive (exp &rest cases)
+  (declare (indent 1))
+  (let ((x (make-symbol "x")))
+    `(let ((,x ,exp))
+       ,(pcase--expand x cases `((t (error "No clause matching `%S'" ,x)))))))
+(defun pcase--trivial-upat-p (upat)
+  (and (symbolp upat) (not (memq upat '(t _ pcase--dontcare)))))
 (defmacro pcase-let* (bindings &rest body)
-  ;; Each binding is (PATTERN VALUE); destructure VALUE against PATTERN (reusing
-  ;; `pcase--compile'), binding the pattern variables for BODY, in order.
-  (let ((lets nil) (i 0))
-    (dolist (b bindings)
-      (let* ((tv (intern (concat "--pl-" (number-to-string i) "--")))
-             (r (pcase--compile (car b) tv)))
-        (setq lets (cons (list tv (car (cdr b))) lets))
-        (dolist (bind (cdr r)) (setq lets (cons bind lets)))
-        (setq i (1+ i))))
-    `(let* ,(reverse lets) ,@body)))
+  (declare (indent 1))
+  (if (null bindings)
+      (macroexp-progn body)
+    (let* ((pat (car (car bindings)))
+           (exp (car (cdr (car bindings))))
+           (rest (if (cdr bindings) (list `(pcase-let* ,(cdr bindings) ,@body))
+                   (or body '(nil)))))
+      (if (pcase--trivial-upat-p pat)
+          `(let ((,pat ,exp)) ,@rest)
+        (let* ((pcase--temps nil)
+               (pcase--names nil)
+               (val (make-symbol "val"))
+               (r (pcase--compile pat val nil t)))
+          `(let ((,val ,exp) ,@(nreverse pcase--temps))
+             ,@(car r)
+             (let ,(mapcar (lambda (b) (list (car b) (cdr b)))
+                           (reverse pcase--names))
+               ,@rest)))))))
 ;; pcase.el `pcase-let': every EXP is evaluated first (into a temporary unless
 ;; the pattern is a plain variable), then `pcase-let*' destructures them.
 (defmacro pcase-let (bindings &rest body)
@@ -6920,9 +6934,6 @@ around BODY, so `(funcall (pcase-lambda (`(,a ,b)) (+ a b)) (list 1 2))' is 3."
 ;; pcase.el `pcase-setq': pairs after the first become a `progn' of single
 ;; `pcase-setq's; a trivial pattern is a plain `setq'; otherwise each pattern
 ;; variable is `setq' to its value, the last assignment being the value.
-(defconst pcase--dontcare-upats '(t _ pcase--dontcare))
-(defun pcase--trivial-upat-p (upat)
-  (and (symbolp upat) (not (memq upat pcase--dontcare-upats))))
 (defmacro pcase-setq (pat val &rest args)
   (cond
    (args
@@ -6941,9 +6952,13 @@ around BODY, so `(funcall (pcase-lambda (`(,a ,b)) (+ a b)) (list 1 2))' is 3."
     `(setq ,pat ,val))
    (t
     (let* ((tv (make-symbol "x"))
-           (r (pcase--compile pat tv)))
-      `(let ((,tv ,val))
-         ,@(mapcar (lambda (b) (list 'setq (car b) (car (cdr b)))) (cdr r)))))))
+           (pcase--temps nil)
+           (pcase--names nil)
+           (r (pcase--compile pat tv nil t)))
+      `(let ((,tv ,val) ,@(nreverse pcase--temps))
+         ,@(car r)
+         ,@(mapcar (lambda (b) (list 'setq (car b) (cdr b)))
+                   (reverse pcase--names)))))))
 (defmacro pcase-dolist (spec &rest body)
   ;; Iterate (cadr SPEC), destructuring each element against (car SPEC).
   (let ((ev (make-symbol "e")))
@@ -7048,6 +7063,55 @@ When SECTION is \\='usage or \\='doc, return only that part."
             (,bodysym ,(macroexp-progn body)))
        (if (eql ,sym ,expsym) ,bodysym
          (macroexp-let* (list (list ,sym ,expsym)) ,bodysym)))))
+;; macroexp.el's `macroexp-if' and `macroexp-let2*', verbatim.
+(defun macroexp-if (test then else)
+  "Return an expression equivalent to \\=`(if ,TEST ,THEN ,ELSE)."
+  (cond
+   ((eq (car-safe else) 'if)
+    (cond
+     ;; Drop this optimization: It's unsafe (it assumes that `test' is
+     ;; pure, or at least idempotent), and it's not used even a single
+     ;; time while compiling Emacs's sources.
+     ;;((equal test (nth 1 else))
+     ;; ;; Doing a test a second time: get rid of the redundancy.
+     ;; (message "macroexp-if: sharing 'test' %S" test)
+     ;; `(if ,test ,then ,@(nthcdr 3 else)))
+     ((equal then (nth 2 else))
+      ;; (message "macroexp-if: sharing 'then' %S" then)
+      `(if (or ,test ,(nth 1 else)) ,then ,@(nthcdr 3 else)))
+     ((equal (macroexp-unprogn then) (nthcdr 3 else))
+      ;; (message "macroexp-if: sharing 'then' with not %S" then)
+      `(if (or ,test (not ,(nth 1 else)))
+           ,then ,@(macroexp-unprogn (nth 2 else))))
+     (t
+      `(cond (,test ,@(macroexp-unprogn then))
+             (,(nth 1 else) ,@(macroexp-unprogn (nth 2 else)))
+             ,@(let ((def (nthcdr 3 else))) (if def `((t ,@def))))))))
+   ((eq (car-safe else) 'cond)
+    `(cond (,test ,@(macroexp-unprogn then)) ,@(cdr else)))
+   ;; Invert the test if that lets us reduce the depth of the tree.
+   ((memq (car-safe then) '(if cond)) (macroexp-if `(not ,test) else then))
+   (t `(if ,test ,then ,@(if else (macroexp-unprogn else))))))
+
+(defmacro macroexp-let2* (test bindings &rest body)
+  "Multiple binding version of `macroexp-let2'.
+
+BINDINGS is a list of elements of the form (SYM EXP) or just SYM,
+which then stands for (SYM SYM).
+Each EXP can refer to symbols specified earlier in the binding list.
+
+TEST has to be a symbol, and if it is nil it can be omitted."
+  (declare (indent 2) (debug (sexp (&rest (sexp form)) body)))
+  (when (consp test) ;; `test' was omitted.
+    (push bindings body)
+    (setq bindings test)
+    (setq test nil))
+  (pcase-exhaustive bindings
+    ('nil (macroexp-progn body))
+    (`(,(or `(,var ,exp) (and (pred symbolp) var (let exp var)))
+       . ,tl)
+     `(macroexp-let2 ,test ,var ,exp
+        (macroexp-let2* ,test ,tl ,@body)))))
 ;; macroexp-small-p (macroexp.el:678): is EXP small enough to duplicate?  gv's
 ;; `if'/`cond' expanders consult it (after `lexical-binding') to decide between
 ;; duplicating the DO code into each branch and building a runtime closure pair.
@@ -7318,6 +7382,7 @@ This is like the `&' operator of the C language."
 ;; (DEFAULT); t wraps it in `(funcall #'(lambda () DEFAULT))', as in Emacs.
 (defvar lexical-binding nil)
 (defvar purify-flag nil)
+(defvar debug-on-error nil)
 (defvar custom-define-hook nil)          ; custom.el:38
 (defvar custom-dont-initialize nil)      ; custom.el:42
 (defvar custom-current-group-alist nil)  ; custom.el:47
@@ -13170,7 +13235,7 @@ No problems result if this variable is not bound.
   (intern (format "(setf %s)" name)))
 
 ;; -- cl--class / cl-slot-descriptor substrate (subset of cl-preloaded.el) --
-(defun cl--find-class (name) (get name 'cl--class))
+(defmacro cl--find-class (type) `(get ,type 'cl--class))
 
 (cl-defstruct (cl-slot-descriptor
                (:conc-name cl--slot-descriptor-)

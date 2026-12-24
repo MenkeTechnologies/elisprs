@@ -3,10 +3,8 @@
 //!
 //! Expectations are GNU Emacs 31.1's (`emacs -Q --batch -l FILE`, lexical
 //! binding, each form wrapped in `(condition-case e FORM (error (list 'ERR e)))`).
-//! A keyword constructor is called through `funcall` in the oracle where it
-//! matters: Emacs inlines `cl-defsubst` constructors during eager expansion,
-//! and elisprs has no `cl-defsubst`, so the two agree on the called function,
-//! not on the inlined form.
+//! A constructor is a `cl-defsubst`, so eager expansion inlines a direct call
+//! to it; `(funcall 'make-r ...)` calls the function.
 
 use elisprs::{eval_str, print, reset_host};
 
@@ -68,8 +66,19 @@ fn keyword_constructor_checks_its_keywords() {
 #[test]
 fn slot_initforms_are_argument_defaults() {
     let def = "(cl-defstruct r (w 1) (h (* w 2)))";
-    assert_eq!(eval(&format!("(progn {def} (make-r :w 5))")), "#s(r 5 10)");
-    assert_eq!(eval(&format!("(progn {def} (make-r))")), "#s(r 1 2)");
+    assert_eq!(
+        eval(&format!("(progn {def} (funcall 'make-r :w 5))")),
+        "#s(r 5 10)"
+    );
+    assert_eq!(
+        eval(&format!("(progn {def} (funcall 'make-r))")),
+        "#s(r 1 2)"
+    );
+    // The inlined call binds the arguments with a parallel `let`.
+    assert_eq!(
+        err(&format!("(progn {def} (make-r :w 5))")),
+        "(void-variable w)"
+    );
     assert_eq!(eval(&format!("(progn {def} (make-r :h 3))")), "#s(r 1 3)");
     // A side-effecting initform does not run when the slot is supplied.
     let counted = "(progn (defvar cnt 0) (cl-defstruct s (a (setq cnt (1+ cnt)))) ";
@@ -130,7 +139,7 @@ fn boa_constructor_arity_errors() {
     );
     assert_eq!(
         err("(progn (cl-defstruct (p2 (:constructor make-p2 (a))) a) (make-p2 :a 1))"),
-        "(wrong-number-of-arguments #[(a) ((record 'p2 a)) (t) nil \"Constructor for objects of type `p2'.\"] 2)"
+        "(wrong-number-of-arguments #[(a) ((record 'p2 a)) (cl-struct-p2-tags t) nil \"Constructor for objects of type `p2'.\"] 2)"
     );
 }
 

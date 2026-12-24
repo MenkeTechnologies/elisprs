@@ -116,8 +116,13 @@ fn make_list_is_a_subr_not_a_closure() {
         "(wrong-number-of-arguments #<subr make-list> 0)"
     );
     assert_eq!(
-        eval("(condition-case e (funcall #'make-list 1) (error e))"),
+        eval("(condition-case e (funcall 'make-list 1) (error e))"),
         "(wrong-number-of-arguments #<subr make-list> 1)"
+    );
+    // `macroexpand-all` makes `(funcall #'F)` the call `(F)` first.
+    assert_eq!(
+        eval("(condition-case e (funcall #'make-list 1) (error e))"),
+        "(wrong-number-of-arguments make-list 1)"
     );
     // Written directly, a subr names the symbol the caller wrote — the same
     // split `a_subr_still_reports_the_designator` pins for the other subrs.

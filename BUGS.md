@@ -6749,12 +6749,9 @@ NAME)` renames the keyword constructor and `(:constructor nil)` drops it.
 - cl-macs.el emits `cl-defsubst` unless `:noinline`, and eager expansion
   inlines a `cl-defsubst` call through its compiler macro, which binds the
   arguments with a parallel `let`. So in Emacs `(make-r :w 5)` at top level
-  signals `(void-variable w)` while `(funcall #'make-r :w 5)` and a
-  `(:noinline t)` struct answer `#s(r 5 10)`. elisprs has no `cl-defsubst`;
-  every constructor is a `cl-defun`, i.e. the `funcall` / `:noinline` column.
-- The closure printed in a constructor's `wrong-number-of-arguments` data
-  carries Emacs's `(cl-struct-NAME-tags … t)` environment, a `defvar` of
-  cl-macs.el's own; elisprs prints `(t)`.
+  signals `(void-variable w)` while `(funcall 'make-r :w 5)` and a
+  `(:noinline t)` struct answer `#s(r 5 10)`. elisprs had no
+  `cl-defsubst`; it follows since Round 54.
 
 ## Oracle drift — what GNU Emacs 31.1 changed under `split-string`, `end-of-file` and `#NrDIGITS`
 
@@ -7664,9 +7661,8 @@ Expectations: `tests/parity_file_truename.rs`,
 - `call-process` DISPLAY is accepted and not acted on (batch Emacs has no
   redisplay to run).
 - The child's environment order (round 46).
-- `cl-defsubst` still defines the function without the inlining compiler
-  macro (R29-E), so a `cl-defstruct` constructor call behaves as the
-  `:noinline` / `funcall` case.
+- `cl-defsubst` defined the function without the inlining compiler macro
+  (R29-E); it has it since Round 54.
 - The file primitives do not dispatch through `file-name-handler-alist`;
   only the files.el functions above do.
 
@@ -7916,9 +7912,7 @@ verbatim in `src/lisp/files-31.el`.
 
 ### Not followed, and why
 
-- EIEIO (`defclass`, `make-instance`, `oref`): `eieio-core.el` is built on
-  cl-generic.el's generalizer protocol (`cl-generic-define-generalizer`), and
-  elisprs's `cl-defgeneric` is its own dispatcher without one.
+- EIEIO: done in Round 54.
 - `where-is-internal` with a single KEYMAP searches only it; keymap.c adds
   `current_global_map`, and nil means `current-active-maps`, which is void.
   elisprs's global map also lacks bindings batch Emacs has (`C-k`).
@@ -7931,3 +7925,59 @@ verbatim in `src/lisp/files-31.el`.
 - Raw-byte characters (`(string #x3fffff)`), `json-serialize`'s unibyte result,
   `encode-coding-string` and `string-limit` with a coding system all need
   unibyte strings (see above).
+
+## Round 54 — cl-generic.el, EIEIO and gv.el from upstream, `handler-bind`
+
+**Oracle: GNU Emacs 31.1** (`emacs -Q --batch -l FILE`, lexical binding). Found
+with hand-written programs of the kind batch scripts contain (object systems,
+file walks, subprocess filters, timers), each form printed with `%S`.
+
+### R54-A. ✅ FIXED — generics, structs, places and EIEIO are the upstream files
+
+`gv.el`, `inline.el`, `cl-macs.el`, `cl-preloaded.el`, `cl-generic.el` and
+`map.el` are now prelude segments, verbatim; `eieio`, `eieio-core`,
+`eieio-base`, `cl-print` and `pp` are bundled libraries. The core prelude's
+smaller `setf`, `cl-flet`, `cl-defstruct` and `cl-defgeneric` only bootstrap
+them. What that changed:
+
+- a method on a struct did not apply to structs that `:include` it, and
+  `&context` specializers and `(setf F)` methods were errors;
+- `defclass`, `make-instance`, `oref`, `with-slots` and slot types were absent;
+- `type-of` an EIEIO object answers its class name;
+- `cl-defsubst` has its compiler macro, so a `cl-defstruct` constructor call is
+  inlined as upstream (R29-E and the note in Round 41);
+- `cl-symbol-macrolet` renames a rebound variable; it substituted into the
+  argument list of a `lambda`, which then failed to compile.
+
+`cl-redefine.el` is the one file assembled by hand: the structs the core
+prelude makes before cl-preloaded.el exists, defined again over the real
+classes. Expectations: `tests/parity_generics_and_eieio.rs`.
+
+### R54-B. ✅ FIXED — `pcase` runs its patterns in order
+
+Every variable of a pattern was bound before any test ran, so in
+`` `(,(or `(,var ,exp) (and (pred symbolp) var (let exp var))) . ,tl) `` the
+second alternative's bindings overwrote the first's, a `guard` before a binder
+saw the wrong variable, and an `app` function ran twice. A pattern now compiles
+to steps that `and` chains left to right. A float, a bare `nil` and an unknown
+head are pcase.el's errors. pcase.el itself is not loaded: its decision-tree
+compiler, interpreted, tripled startup. Expectations:
+`tests/parity_pcase_sequencing.rs`.
+
+### R54-C. ✅ FIXED — `handler-bind`, and a `(:documentation FORM)` body
+
+`handler-bind-1` keeps its handlers on the same stack as `condition-case` and
+runs them at the signal, before anything unwinds, with the handlers above it
+muted, as `signal_or_quit` does. `(funcall #'F ...)` is expanded to `(F ...)`,
+as macroexp.el does, an alias of a special form (`cl-locally`) is one, and
+`elisp -e` evaluates like `emacs --eval`, expanding a call when it is reached.
+A `lambda` or `defun` body that starts with `(:documentation FORM)` evaluates
+FORM for its docstring.
+
+### Not followed, and why
+
+- `make-process`, `start-process` and `accept-process-output` need asynchronous
+  processes; `make-thread` and `make-mutex` need coroutines.
+- `encode-coding-string` and `decode-coding-string` need unibyte strings.
+- `byte-compile` is void: elisprs has no byte-code object to answer.
+- `(documentation 'car)` is nil: the C primitives' docstrings are not included.

@@ -24,9 +24,8 @@ pub const KEYMAP_C: &str = include_str!("lisp/keymap-c.el");
 /// `textprop.c` queries that combine overlays with text properties.
 pub const TEXTPROP_C: &str = include_str!("lisp/textprop-c.el");
 
-/// `map.el`'s generic functions, dispatched by hand on `list`, `hash-table` and
-/// `array`.
-pub const MAP_31: &str = include_str!("lisp/map-31.el");
+/// emacs-lisp/map.el, verbatim.
+pub const MAP_31: &str = include_str!("lisp/map.el");
 
 /// editfns.c's fields, minibuf.c's `minibufferp`, character.c's
 /// `char-script-table` and keyboard.c's overriding keymaps: the C the editing
@@ -76,6 +75,21 @@ pub const REPLACE_31: &str = include_str!("lisp/replace-31.el");
 /// library through `autoload-do-load`; the rest of a library's functions stay
 /// unbound until it is `require`d, as in a stock `emacs -Q`.
 pub const AUTOLOADS: &str = r#"
+(autoload 'defclass "eieio" nil nil t)
+(autoload 'make-instance "eieio" nil nil)
+(autoload 'eieio-defclass-autoload "eieio-core" nil nil)
+(autoload 'pp "pp" nil nil)
+(autoload 'pp-to-string "pp" nil nil)
+(autoload 'pp-buffer "pp" nil t)
+(autoload 'pp-display-expression "pp" nil nil)
+(autoload 'pp-eval-expression "pp" nil t)
+(autoload 'pp-macroexpand-expression "pp" nil t)
+(autoload 'pp-eval-last-sexp "pp" nil t)
+(autoload 'pp-macroexpand-last-sexp "pp" nil t)
+(autoload 'pp-emacs-lisp-code "pp" nil nil)
+(autoload 'cl-prin1 "cl-print" nil nil)
+(autoload 'cl-prin1-to-string "cl-print" nil nil)
+(autoload 'cl-print-to-string-with-limit "cl-print" nil nil)
 (autoload 'parse-time-string "parse-time" nil nil)
 (autoload 'char-fold-to-regexp "char-fold" nil nil)
 (autoload 'describe-char-fold-equivalences "char-fold" nil t)
@@ -89,7 +103,7 @@ pub const AUTOLOADS: &str = r#"
 "#;
 
 /// The `defface' forms of every face batch Emacs has, verbatim, in face-id
-/// order; loaded first so later definitions keep that order.
+/// order; loaded before the segments that define faces of their own.
 pub const FACES_31: &str = include_str!("lisp/faces-31.el");
 
 /// Definitions from subr.el, files.el, minibuffer.el, font-core.el, startup.el,
@@ -120,11 +134,43 @@ pub const STARTUP_SCRATCH: &str = r#"
 	    (funcall initial-major-mode))))
 "#;
 
+/// emacs-lisp/inline.el, gv.el and cl-macs.el, verbatim: `define-inline`, the
+/// generalized places and the cl-lib macros. The core prelude bootstraps with
+/// smaller definitions of `setf`, `cl-flet`, `cl-defstruct` and friends; these
+/// replace them, and everything loaded later is expanded by them.
+pub const INLINE: &str = include_str!("lisp/inline.el");
+
+/// See [`INLINE`].
+pub const GV: &str = include_str!("lisp/gv.el");
+/// See [`INLINE`].
+pub const CL_MACS: &str = include_str!("lisp/cl-macs.el");
+
+/// emacs-lisp/cl-preloaded.el, verbatim: the struct and built-in type classes.
+pub const CL_PRELOADED: &str = include_str!("lisp/cl-preloaded.el");
+
+/// The structs the core prelude defined before cl-preloaded.el existed for it,
+/// defined again over the real class objects.
+pub const CL_REDEFINE: &str = include_str!("lisp/cl-redefine.el");
+
+/// emacs-lisp/cl-generic.el, verbatim.
+pub const CL_GENERIC: &str = include_str!("lisp/cl-generic.el");
+
+/// The places and compiler macros declared by accessors of subr.el, cl-lib.el,
+/// cl-extra.el, seq.el and simple.el, verbatim.
+pub const CL_PLACES_31: &str = include_str!("lisp/cl-places-31.el");
+
 /// Every segment, in load order.
-pub const SEGMENTS: [&str; 27] = [
+pub const SEGMENTS: [&str; 34] = [
+    SUBR_31,
+    INLINE,
+    GV,
+    CL_MACS,
+    CL_PRELOADED,
+    CL_REDEFINE,
+    CL_GENERIC,
+    CL_PLACES_31,
     FACES_31,
     TIME_DATE,
-    SUBR_31,
     FILES_31,
     KEYMAP_C,
     TEXTPROP_C,

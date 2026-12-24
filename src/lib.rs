@@ -79,6 +79,20 @@ pub fn eval_str(src: &str) -> Result<Value, String> {
     eval_forms(src)
 }
 
+/// Evaluate `src` as `emacs --eval` does: each form is handed to `eval` with
+/// lexical binding, which expands a macro call when it reaches it. (A loaded
+/// file, which is what [`eval_str`] models, has each form expanded first.)
+/// Returns the last form's value.
+pub fn eval_command_line(src: &str) -> Result<Value, String> {
+    load_prelude();
+    let eval = host::with_host(|h| h.intern("eval"));
+    let mut last = Value::Undef;
+    for form in read_forms(src)? {
+        last = host::call_function(&eval, &[form, Value::Bool(true)])?;
+    }
+    Ok(last)
+}
+
 /// Read every top-level form of `src` into the reader's s-expression form — the
 /// elisp AST. Backs `elisp --dump-ast`; does not macro-expand, lower, or run.
 pub fn read_forms(src: &str) -> Result<Vec<Value>, String> {
@@ -290,8 +304,12 @@ fn load_prelude() {
         .into_iter()
         .chain(prelude_31::SEGMENTS)
     {
-        let Ok(forms) = host::with_host(|h| reader::read_all(h, src)) else {
-            continue;
+        let forms = match host::with_host(|h| reader::read_all(h, src)) {
+            Ok(forms) => forms,
+            Err(e) => {
+                eprintln!("elisprs: prelude segment unreadable: {e}");
+                continue;
+            }
         };
         for form in &forms {
             let r = (|| -> Result<(), String> {

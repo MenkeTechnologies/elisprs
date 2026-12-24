@@ -29,6 +29,26 @@ pub const LIBRARIES: &[Library] = &[
         source: include_str!("lisp/char-fold-data.el"),
     },
     Library {
+        name: "cl-print",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/cl-print.el"),
+    },
+    Library {
+        name: "eieio",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/eieio.el"),
+    },
+    Library {
+        name: "eieio-base",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/eieio-base.el"),
+    },
+    Library {
+        name: "eieio-core",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/eieio-core.el"),
+    },
+    Library {
         name: "generator",
         dir: "emacs-lisp",
         source: include_str!("lisp/generator.el"),
@@ -42,6 +62,11 @@ pub const LIBRARIES: &[Library] = &[
         name: "parse-time",
         dir: "calendar",
         source: include_str!("lisp/parse-time.el"),
+    },
+    Library {
+        name: "pp",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/pp.el"),
     },
     Library {
         name: "rx",
