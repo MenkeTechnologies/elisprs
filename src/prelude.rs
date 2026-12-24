@@ -5048,210 +5048,6 @@ removed, and one that spans the range is split in two -- which is why this needs
   (while (> arg 0)
     (skip-syntax-forward (char-to-string (char-syntax (char-after))))
     (setq arg (1- arg))))
-;; thingatpt.el (Emacs 31.1): the generic THING machinery and the things
-;; that need no window, URL or file-system support.
-(defvar thing-at-point-provider-alist nil)
-(defvar forward-thing-provider-alist nil)
-(defvar bounds-of-thing-at-point-provider-alist nil)
-(defun forward-thing (thing &optional n)
-  (setq n (or n 1))
-  (if (assq thing forward-thing-provider-alist)
-      (let* ((backward (< n 0))
-             (reducer (if backward #'max #'min))
-             (limit (if backward (point-min) (point-max))))
-        (catch 'done
-          (dotimes (_ (abs n))
-            (let ((new-point (seq-reduce
-                              (lambda (value elt)
-                                (if (eq (car elt) thing)
-                                    (save-excursion
-                                      (funcall (cdr elt) backward)
-                                      (if value
-                                          (funcall reducer value (point))
-                                        (point)))
-                                  value))
-                              forward-thing-provider-alist nil)))
-              (if (and new-point (/= new-point (point)))
-                  (goto-char new-point)
-                (goto-char limit)
-                (throw 'done t))))))
-    (let ((forward-op (or (get thing 'forward-op)
-                          (intern-soft (format "forward-%s" thing)))))
-      (if (functionp forward-op)
-          (funcall forward-op n)
-        (error "Can't determine how to move over a %s" thing)))))
-(defun bounds-of-thing-at-point (thing)
-  (cond
-   ((seq-some (lambda (elt)
-                (and (eq (car elt) thing)
-                     (funcall (cdr elt))))
-              bounds-of-thing-at-point-provider-alist))
-   ((get thing 'bounds-of-thing-at-point)
-    (funcall (get thing 'bounds-of-thing-at-point)))
-   ((and (not (eq thing 'whitespace))
-         (save-excursion
-           (goto-char (point-min))
-           (not (re-search-forward "[^\t\n ]" nil t))))
-    nil)
-   (t
-    (let ((orig (point)))
-      (ignore-errors
-        (save-excursion
-          (funcall
-           (or (get thing 'end-op)
-               (lambda () (forward-thing thing 1))))
-          (funcall
-           (or (get thing 'beginning-op)
-               (lambda () (forward-thing thing -1))))
-          (let ((beg (point)))
-            (if (<= beg orig)
-                (let ((real-end
-                       (progn
-                         (funcall
-                          (or (get thing 'end-op)
-                              (lambda () (forward-thing thing 1))))
-                         (point))))
-                  (when (and (<= orig real-end) (< beg real-end))
-                    (cons beg real-end)))
-              (goto-char orig)
-              (funcall
-               (or (get thing 'beginning-op)
-                   (lambda () (forward-thing thing -1))))
-              (funcall
-               (or (get thing 'end-op)
-                   (lambda () (forward-thing thing 1))))
-              (let ((end (point))
-                    (real-beg
-                     (progn
-                       (funcall
-                        (or (get thing 'beginning-op)
-                            (lambda () (forward-thing thing -1))))
-                       (point))))
-                (if (and (<= real-beg orig) (<= orig end) (< real-beg end))
-                    (cons real-beg end)))))))))))
-(defun thing-at-point (thing &optional no-properties)
-  (let ((text
-         (cond
-          ((let ((alist thing-at-point-provider-alist)
-                 elt result)
-             (while (and alist (null result))
-               (setq elt (car alist)
-                     alist (cdr alist))
-               (and (eq (car elt) thing)
-                    (setq result (funcall (cdr elt)))))
-             result))
-          ((get thing 'thing-at-point)
-           (funcall (get thing 'thing-at-point)))
-          (t
-           (let ((bounds (bounds-of-thing-at-point thing)))
-             (when bounds
-               (buffer-substring (car bounds) (cdr bounds))))))))
-    (when (and text no-properties (sequencep text))
-      (set-text-properties 0 (length text) nil text))
-    text))
-(defun beginning-of-thing (thing)
-  (let ((bounds (bounds-of-thing-at-point thing)))
-    (or bounds (error "No %s here" thing))
-    (goto-char (car bounds))))
-(defun end-of-thing (thing)
-  (let ((bounds (bounds-of-thing-at-point thing)))
-    (or bounds (error "No %s here" thing))
-    (goto-char (cdr bounds))))
-(put 'line 'beginning-op
-     (lambda () (if (bolp) (forward-line -1) (beginning-of-line))))
-(defun thing-at-point--end-of-sexp ()
-  (let ((char-syntax (syntax-after (point))))
-    (if (or (eq char-syntax ?\))
-            (and (eq char-syntax ?\") (nth 3 (syntax-ppss))))
-        (forward-char 1)
-      (condition-case _
-          (forward-sexp 1)
-        (scan-error nil)))))
-(put 'sexp 'end-op 'thing-at-point--end-of-sexp)
-(defun thing-at-point--beginning-of-sexp ()
-  (let ((char-syntax (char-syntax (char-before))))
-    (if (or (eq char-syntax ?\()
-            (and (eq char-syntax ?\") (nth 3 (syntax-ppss))))
-        (forward-char -1)
-      (forward-sexp -1))))
-(put 'sexp 'beginning-op 'thing-at-point--beginning-of-sexp)
-(put 'symbol 'beginning-op 'thing-at-point--beginning-of-symbol)
-(defun thing-at-point--beginning-of-symbol ()
-  (and (re-search-backward "\\(\\sw\\|\\s_\\)+")
-       (skip-syntax-backward "w_")))
-(put 'list 'bounds-of-thing-at-point 'thing-at-point-bounds-of-list-at-point)
-(defun thing-at-point-bounds-of-list-at-point ()
-  (save-excursion
-    (if (ignore-errors (up-list -1))
-        (ignore-errors (cons (point) (progn (forward-sexp) (point))))
-      (let ((bound (bounds-of-thing-at-point 'sexp)))
-        (and bound
-             (<= (car bound) (point)) (< (point) (cdr bound))
-             bound)))))
-(put 'buffer 'end-op (lambda () (goto-char (point-max))))
-(put 'buffer 'beginning-op (lambda () (goto-char (point-min))))
-(defun thing-at-point-looking-at (regexp &optional distance)
-  (let* ((old (point))
-         (beg (if distance (max (point-min) (- old distance)) (point-min)))
-         (end (if distance (min (point-max) (+ old distance))))
-         prev match)
-    (save-excursion
-      (goto-char beg)
-      (while (and (setq prev (point)
-                        match (re-search-forward regexp end t))
-                  (< (match-end 0) old))
-        (goto-char (match-beginning 0))
-        (unless (< prev (point)) (forward-char))))
-    (and match (<= (match-beginning 0) old (match-end 0)))))
-(defun word-at-point (&optional no-properties)
-  (thing-at-point 'word no-properties))
-(defun thing-at-point--read-from-whole-string (str)
-  (let* ((read-data (read-from-string str))
-         (more-left
-          (condition-case nil
-              (progn (ignore (read-from-string (substring str (cdr read-data))))
-                     t)
-            (end-of-file nil))))
-    (if more-left
-        (error "Can't read whole string")
-      (car read-data))))
-(defun form-at-point (&optional thing pred)
-  (let* ((obj (thing-at-point (or thing 'sexp)))
-         (sexp (if (stringp obj)
-                   (ignore-errors
-                     (thing-at-point--read-from-whole-string obj))
-                 obj)))
-    (if (or (not pred) (funcall pred sexp)) sexp)))
-(defun sexp-at-point ()
-  (form-at-point 'sexp))
-(defun symbol-at-point ()
-  (let ((thing (thing-at-point 'symbol)))
-    (if thing (intern thing))))
-(defvar thing-at-point-decimal-regexp
-  "-?[0-9]+\\.?[0-9]*")
-(defvar thing-at-point-hexadecimal-regexp
-  "\\(0x\\|#x\\)\\([a-fA-F0-9]+\\)")
-(defun number-at-point ()
-  (cond
-   ((thing-at-point-looking-at thing-at-point-hexadecimal-regexp 500)
-    (string-to-number
-     (buffer-substring (match-beginning 2) (match-end 2))
-     16))
-   ((thing-at-point-looking-at thing-at-point-decimal-regexp 500)
-    (string-to-number
-     (buffer-substring (match-beginning 0) (match-end 0))))))
-(put 'number 'bounds-of-thing-at-point
-     (lambda ()
-       (and (or (thing-at-point-looking-at thing-at-point-hexadecimal-regexp 500)
-                (thing-at-point-looking-at thing-at-point-decimal-regexp 500))
-            (cons (match-beginning 0) (match-end 0)))))
-(put 'number 'forward-op 'forward-word)
-(put 'number 'thing-at-point 'number-at-point)
-(defun list-at-point (&optional ignore-comment-or-string)
-  (let ((ppss (and ignore-comment-or-string (syntax-ppss))))
-    (save-excursion
-      (goto-char (or (nth 8 ppss) (point)))
-      (form-at-point 'list 'listp))))
 ;; buffer-hash: a SHA-1 of the buffer contents (BUFFER arg ignored — current only).
 (defun buffer-hash (&optional _buffer) (sha1 (buffer-string)))
 ;; Character at/before point (0 at the buffer's end/start), like Emacs.
@@ -8074,6 +7870,30 @@ should be a keymap."
               (t (setq tail (cdr tail))))))
     res))
 
+(defun keymap--get-keyelt (object)
+  "get_keyelt: the binding itself of a possible menu item."
+  (let ((done nil))
+    (while (not done)
+      (cond
+       ((not (consp object)) (setq done t))
+       ((eq (car object) 'menu-item)
+        ;; (menu-item NAME DEFN PROPERTY VALUE...), where `:filter' computes the
+        ;; binding from DEFN.
+        (setq object (cdr object) done t)
+        (when (consp object)
+          (let ((tail (cdr object)) (looking t))
+            (setq object (if (consp tail) (car tail) tail))
+            (while (and looking (consp tail) (consp (cdr tail)))
+              (setq tail (cdr tail))
+              (when (and (eq (car tail) :filter) (consp (cdr tail)))
+                (setq object (condition-case nil
+                                 (eval (list (car (cdr tail)) (list 'quote object)) t)
+                               (error nil))
+                      looking nil))))))
+       ((stringp (car object)) (setq object (cdr object)))
+       (t (setq done t))))
+    object))
+
 ;; Replace or prepend a binding for EVENT in KM's own bindings.
 (defun keymap--set-binding (km event def)
   (let ((cell (keymap--own-binding km event)))
@@ -8125,8 +7945,8 @@ Returns DEF."
         (consumed nil))
     (while (cdr events)
       (setq consumed (cons (car events) consumed))
-      (let* ((raw (cdr (or (keymap--own-binding km (car events))
-                           (cons nil nil))))
+      (let* ((raw (keymap--get-keyelt
+                   (cdr (keymap--own-binding km (car events)))))
              (sub (keymap--get raw)))
         (cond
          ((keymapp sub) (setq km (keymap--get sub)))

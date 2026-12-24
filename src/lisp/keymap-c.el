@@ -602,21 +602,6 @@ in case you use it as a menu with `x-popup-menu'."
 
 ;;;; accessible-keymaps, where-is-internal (keymap.c).
 
-(defun keymap--get-keyelt (object)
-  "get_keyelt: the binding itself of a possible menu item."
-  (let ((done nil))
-    (while (not done)
-      (cond
-       ((not (consp object)) (setq done t))
-       ((eq (car object) (quote menu-item))
-        (if (consp (cdr object))
-            (progn (setq object (cdr (cdr object)))
-                   (when (consp object) (setq object (car object))))
-          (setq done t)))
-       ((stringp (car object)) (setq object (cdr object)))
-       (t (setq done t))))
-    object))
-
 (defun accessible-keymaps (keymap &optional prefix)
   "Find all keymaps accessible via prefix characters from KEYMAP.
 Returns a list of elements of the form (KEYS . MAP), where the sequence

@@ -7997,3 +7997,44 @@ Expectations: `tests/parity_batch_helpers.rs`.
 - `(documentation 'car)` is nil: the C primitives' docstrings are not included.
 - `called-interactively-p` inside a `condition-case` or `unwind-protect` body is
   nil: those bodies run as closures of their own, one frame down.
+
+## Round 55 — `require` finds the libraries scripts use
+
+**Oracle: GNU Emacs 31.1.** Found by asking for each library a batch program
+commonly requires and running its main functions.
+
+### R55-A. ✅ FIXED — the libraries themselves
+
+`(require 'ring)`, `dom`, `calendar`, `thingatpt` and most others signalled
+`file-missing`, also where the prelude had some of their functions. They are
+bundled verbatim now (`src/bundled.rs` lists them), with the autoloads Emacs has
+for them. thingatpt.el's `url`, `filename`, `email` and `string` things come with
+it. Expectations: `tests/parity_required_libraries.rs`.
+
+### R55-B. ✅ FIXED — what they needed
+
+- `define-key` and `lookup-key` did not look inside a menu item for its keymap,
+  so `[menu-bar x y]` under `("Name" . KEYMAP)` was "starts with non-prefix
+  key"; `:filter` was ignored.
+- `dlet` was a plain `let`, so code run by `eval` in its body saw void
+  variables.
+- `minibuffer-local-map` and the completion maps, `keymap-read-only-bind`,
+  `make-mode-line-mouse-map`, `set-buffer-multibyte`, `url-parse-query-string`,
+  `url-build-query-string`, `url-insert-entities-in-string` and
+  `add-to-invisibility-spec` were void.
+
+### Not followed, and why
+
+- url.el, bindat.el, puny.el's encoder and the mail parsers need unibyte
+  strings and coding systems.
+- comint.el, shell.el and pcomplete.el need buffer-local advice places
+  (`(add-function :around (local 'VAR) ...)`).
+- `ansi-color-apply` needs `face-foreground`: faces have no attributes here.
+- `ert-run-test` and the other ert.el entry points: the core prelude's `ert` is
+  a smaller one.
+- A macro defined after the form that uses it was compiled is
+  `invalid-function` when the call is reached; Emacs's interpreter expands it
+  then.
+- A call or binding list that is a circular `#1=` structure: the compiler
+  allocates without bound. Emacs loops forever on most of them, but reads
+  `#1=[a #1#]` as a constant.
