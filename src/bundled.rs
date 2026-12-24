@@ -78,6 +78,31 @@ pub const LIBRARIES: &[Library] = &[
         dir: "emacs-lisp",
         source: include_str!("lisp/thunk.el"),
     },
+    Library {
+        name: "tty-colors",
+        dir: "term",
+        source: include_str!("lisp/tty-colors.el"),
+    },
+    Library {
+        name: "wid-edit",
+        dir: "",
+        source: include_str!("lisp/wid-edit.el"),
+    },
+    Library {
+        name: "xml",
+        dir: "",
+        source: include_str!("lisp/xml.el"),
+    },
+    Library {
+        name: "color",
+        dir: "",
+        source: include_str!("lisp/color.el"),
+    },
+    Library {
+        name: "benchmark",
+        dir: "emacs-lisp",
+        source: include_str!("lisp/benchmark.el"),
+    },
 ];
 
 /// The bundled library `file` names: a bare name, with or without `.el`.

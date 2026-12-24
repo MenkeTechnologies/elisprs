@@ -7926,7 +7926,7 @@ verbatim in `src/lisp/files-31.el`.
   `encode-coding-string` and `string-limit` with a coding system all need
   unibyte strings (see above).
 
-## Round 54 — cl-generic.el, EIEIO and gv.el from upstream, `handler-bind`
+## Round 54 — cl-generic.el, EIEIO and gv.el from upstream, `handler-bind`, batch helpers
 
 **Oracle: GNU Emacs 31.1** (`emacs -Q --batch -l FILE`, lexical binding). Found
 with hand-written programs of the kind batch scripts contain (object systems,
@@ -7974,6 +7974,20 @@ as macroexp.el does, an alias of a special form (`cl-locally`) is one, and
 A `lambda` or `defun` body that starts with `(:documentation FORM)` evaluates
 FORM for its docstring.
 
+### R54-D. ✅ FIXED — functions batch scripts call that were void
+
+`src/lisp/batch-31.el` and additions to `src/lisp/subr-31.el`: `make-temp-file`,
+`with-temp-file`, `append-to-file`, `directory-files-recursively`,
+`file-expand-wildcards`, `copy-directory`, `locate-dominating-file`, the
+symbolic file modes, `load-file`, `cd`, `file-name-completion`,
+`call-process-region`, `shell-command-on-region`, `call-interactively`,
+`called-interactively-p` (it was always nil), `global-set-key` and its
+relatives, `setopt`, `customize-set-variable`, `text-mode`, `sit-for`, and tty
+colors. `xml`, `color`, `benchmark`, `wid-edit` and `tty-colors` are bundled.
+`sleep-for` runs the timers that come due. `(directory-files DIR nil nil nil
+COUNT)` was an arity error and `(write-region nil nil FILE)` a type error.
+Expectations: `tests/parity_batch_helpers.rs`.
+
 ### Not followed, and why
 
 - `make-process`, `start-process` and `accept-process-output` need asynchronous
@@ -7981,3 +7995,5 @@ FORM for its docstring.
 - `encode-coding-string` and `decode-coding-string` need unibyte strings.
 - `byte-compile` is void: elisprs has no byte-code object to answer.
 - `(documentation 'car)` is nil: the C primitives' docstrings are not included.
+- `called-interactively-p` inside a `condition-case` or `unwind-protect` body is
+  nil: those bodies run as closures of their own, one frame down.

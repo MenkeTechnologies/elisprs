@@ -98,6 +98,19 @@ pub const AUTOLOADS: &str = r#"
 (autoload 'rx-let "rx" nil nil t)
 (autoload 'rx-let-eval "rx" nil nil t)
 (autoload 'rx-define "rx" nil nil t)
+(autoload 'benchmark-run "benchmark" nil nil 'macro)
+(autoload 'benchmark-run-compiled "benchmark" nil nil 'macro)
+(autoload 'benchmark-call "benchmark")
+(autoload 'benchmark-progn "benchmark" nil nil 'macro)
+(autoload 'color-name-to-rgb "color")
+(autoload 'xml-parse-file "xml")
+(autoload 'xml-parse-region "xml")
+(autoload 'tty-color-alist "tty-colors")
+(autoload 'tty-color-define "tty-colors")
+(autoload 'tty-color-values "tty-colors")
+(autoload 'tty-color-desc "tty-colors")
+(autoload 'widget-apply "wid-edit")
+(autoload 'widget-convert "wid-edit")
 (autoload 'rx--pcase-macroexpander "rx" nil nil)
 (define-symbol-prop 'rx 'pcase-macroexpander 'rx--pcase-macroexpander)
 "#;
@@ -159,8 +172,13 @@ pub const CL_GENERIC: &str = include_str!("lisp/cl-generic.el");
 /// cl-extra.el, seq.el and simple.el, verbatim.
 pub const CL_PLACES_31: &str = include_str!("lisp/cl-places-31.el");
 
+/// Functions and macros batch scripts call that the core prelude lacked: from
+/// subr.el, files.el, simple.el, custom.el, cus-edit.el and text-mode.el verbatim, and
+/// ports of dired.c, callproc.c and callint.c primitives.
+pub const BATCH_31: &str = include_str!("lisp/batch-31.el");
+
 /// Every segment, in load order.
-pub const SEGMENTS: [&str; 34] = [
+pub const SEGMENTS: [&str; 35] = [
     SUBR_31,
     INLINE,
     GV,
@@ -188,6 +206,7 @@ pub const SEGMENTS: [&str; 34] = [
     SIMPLE_31,
     TIMER,
     REPLACE_31,
+    BATCH_31,
     AUTOLOADS,
     LISP_MODES_DEPS_31,
     EASYMENU,

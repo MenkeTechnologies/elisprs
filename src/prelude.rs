@@ -4029,10 +4029,16 @@ Signal an error if unsuccessful."
       (dolist (dir create-list)
 	(setq already-dir (files--ensure-directory dir)))
       already-dir)))
-(defun directory-files (dir &optional full match nosort)
+(defun directory-files (dir &optional full match nosort count)
   ;; Names in DIR (incl. "." ".."), sorted unless NOSORT, filtered by MATCH regexp;
   ;; with FULL, each name is prefixed with DIR's expanded path (uncollapsed).
-  (let ((names (--directory-files-- dir match nosort)))
+  ;; COUNT keeps the first COUNT names read, before sorting.
+  (when (and count (not (natnump count)))
+    (signal 'wrong-type-argument (list 'natnump count)))
+  (let ((names (--directory-files-- dir match (or nosort count))))
+    (when count
+      (setq names (take count names))
+      (unless nosort (setq names (sort names #'string-lessp))))
     (if full
         (let ((d (file-name-as-directory (expand-file-name dir))))
           (mapcar (lambda (n) (concat d n)) names))
@@ -12165,7 +12171,9 @@ rather than files.  These modes usually use read-only buffers."
   "The raw prefix argument for the next command.")
 ;; Interactive invocation is not modeled (no `call-interactively'); a command
 ;; called from Lisp — the only path here — is never an interactive call.
-(defun called-interactively-p (&optional _kind) nil)
+(defun called-interactively-p (&optional kind)
+  ;; Batch Emacs is `noninteractive', where KIND `interactive' is never t.
+  (and (not (eq kind 'interactive)) (--called-interactively--)))
 ;; Batch has no echo area / mode line.
 (defun current-message () nil)
 (defun force-mode-line-update (&optional _all) nil)

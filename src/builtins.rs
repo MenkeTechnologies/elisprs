@@ -9153,6 +9153,96 @@ fn set_file_modes(h: &mut ElispHost, a: &[Value]) -> R {
     }
     Ok(Value::Undef)
 }
+/// Whether the function that called `called-interactively-p` (whose own frame
+/// is the innermost one) was itself called by `funcall-interactively`.
+fn called_interactively(h: &mut ElispHost, _a: &[Value]) -> R {
+    let caller = h.eval_depth.checked_sub(1);
+    Ok(nil_or(
+        caller.is_some() && h.interactive_depths.last().copied() == caller,
+    ))
+}
+/// fileio.c `Fdefault_file_modes`: `~umask & 0777`.
+fn default_file_modes(_h: &mut ElispHost, _a: &[Value]) -> R {
+    // SAFETY: `umask` only swaps the process mask, restored at once.
+    let mask = unsafe {
+        let mask = libc::umask(0);
+        libc::umask(mask);
+        mask
+    };
+    Ok(Value::Int((!i64::from(mask)) & 0o777))
+}
+/// fileio.c `Fset_default_file_modes`: the umask becomes `~MODE & 0777`.
+fn set_default_file_modes(h: &mut ElispHost, a: &[Value]) -> R {
+    let mode = as_fixnum_named(h, &a[0], "fixnump")?;
+    // SAFETY: `umask` takes any value and cannot fail.
+    unsafe { libc::umask((!mode & 0o777) as libc::mode_t) };
+    Ok(Value::Undef)
+}
+/// fileio.c `Fmake_temp_file_internal`: a new file (mode 0600), or with a
+/// non-nil DIR-FLAG a new directory (mode 0700), named PREFIX, six random
+/// characters and SUFFIX. A string TEXT is written to the new file.
+fn make_temp_file_internal(h: &mut ElispHost, a: &[Value]) -> R {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let prefix = as_string(h, &a[0])?;
+    let suffix = as_string(h, &a[2])?;
+    let directory = !is_nil(&a[1]);
+    let what = if directory {
+        "Creating directory with prefix"
+    } else {
+        "Creating file with prefix"
+    };
+    let text = h.str_text(&a[3]).map(str::to_string);
+    loop {
+        let name = format!("{prefix}{}{suffix}", temp_name_letters());
+        let made = if directory {
+            std::fs::DirBuilder::new().mode(0o700).create(&name)
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&name)
+                .and_then(|mut f| f.write_all(text.as_deref().unwrap_or("").as_bytes()))
+        };
+        match made {
+            Ok(()) => return Ok(h.new_string(name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(report_file_errno(h, what, &[&prefix], &e)),
+        }
+    }
+}
+/// The six characters gnulib `gen_tempname` puts in place of `XXXXXX`.
+fn temp_name_letters() -> String {
+    const LETTERS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    (0..6)
+        .map(|_| LETTERS[random_fixnum().rem_euclid(62) as usize] as char)
+        .collect()
+}
+/// fileio.c `Fset_file_times`: set both the access and the modification time.
+fn set_file_times(h: &mut ElispHost, a: &[Value]) -> R {
+    let name = as_string(h, &a[0])?;
+    let (sec, nsec) = time_arg_split(h, a.get(1))?;
+    let flags = if nofollow_flag(h, a.get(2)) {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let stamp = libc::timespec {
+        tv_sec: sec as libc::time_t,
+        tv_nsec: nsec as libc::c_long,
+    };
+    let Ok(c) = std::ffi::CString::new(remove_slash_colon(&name)) else {
+        let e = std::io::Error::from_raw_os_error(libc::EINVAL);
+        return Err(report_file_errno(h, "Setting file times", &[&name], &e));
+    };
+    // SAFETY: `c` is NUL-terminated and the two timestamps outlive the call.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [stamp, stamp].as_ptr(), flags) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(report_file_errno(h, "Setting file times", &[&name], &e));
+    }
+    Ok(Value::Bool(true))
+}
 /// fileio.c `Ffile_newer_than_file_p`: nil when FILE1 does not exist, t
 /// when only FILE2 does not, else whether FILE1's modification time is
 /// later. Both names are expanded and lose a trailing slash
@@ -11386,8 +11476,14 @@ fn write_region(h: &mut ElispHost, a: &[Value]) -> R {
         Some(s) => s,
         None => {
             let len = h.cur_buf_ref().text.len() as i64;
-            let s = as_int(h, &a[0])?.clamp(1, len + 1);
-            let e = match a.get(1) {
+            // A nil START is the whole buffer, whatever END says.
+            let whole = is_nil(&a[0]);
+            let s = if whole {
+                1
+            } else {
+                as_int(h, &a[0])?.clamp(1, len + 1)
+            };
+            let e = match a.get(1).filter(|_| !whole) {
                 Some(v) if !is_nil(v) => as_int(h, v)?.clamp(1, len + 1),
                 _ => len + 1,
             };
@@ -12364,6 +12460,8 @@ pub fn install(h: &mut ElispHost) {
     s("mapconcat", 2, Some(3), intercepted_subr);
     s("maphash", 2, Some(2), intercepted_subr);
     s("handler-bind-1", 1, None, intercepted_subr);
+    s("funcall-interactively", 1, None, intercepted_subr);
+    s("--called-interactively--", 0, Some(0), called_interactively);
     s("mapatoms", 1, Some(2), intercepted_subr);
     s("load", 1, Some(5), intercepted_subr);
     s("eval", 1, Some(2), intercepted_subr);
@@ -12478,6 +12576,15 @@ pub fn install(h: &mut ElispHost) {
     s("file-attributes", 1, Some(2), file_attributes);
     s("file-modes", 1, Some(2), file_modes);
     s("set-file-modes", 2, Some(3), set_file_modes);
+    s("default-file-modes", 0, Some(0), default_file_modes);
+    s("set-default-file-modes", 1, Some(1), set_default_file_modes);
+    s("set-file-times", 1, Some(3), set_file_times);
+    s(
+        "make-temp-file-internal",
+        4,
+        Some(4),
+        make_temp_file_internal,
+    );
     s("file-newer-than-file-p", 2, Some(2), file_newer_than_file_p);
     s(
         "file-accessible-directory-p",

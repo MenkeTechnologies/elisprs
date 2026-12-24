@@ -1476,6 +1476,9 @@ pub struct ElispHost {
     pub(crate) dynamic_binding: bool,
     /// Elisp call depth (`run_closure` nesting), bounded by `max-lisp-eval-depth`.
     pub(crate) eval_depth: usize,
+    /// The `eval_depth` of each frame `funcall-interactively` is running, which
+    /// `called-interactively-p` compares its caller's frame with.
+    pub(crate) interactive_depths: Vec<usize>,
     /// Arena handle of `max-lisp-eval-depth`, resolved once on first use so the
     /// per-call limit check is an array index rather than an obarray lookup.
     max_depth_sym: Option<u32>,
@@ -1961,6 +1964,7 @@ impl ElispHost {
             lex: None,
             dynamic_binding: false,
             eval_depth: 0,
+            interactive_depths: Vec::new(),
             max_depth_sym: None,
             intrinsic_macro_cells: HashMap::new(),
             compiling_form: false,
@@ -7792,6 +7796,7 @@ const FILE_NAME_ARGS: &[(&str, &[usize])] = &[
     ("file-attributes", &[0]),
     ("file-modes", &[0]),
     ("set-file-modes", &[0]),
+    ("set-file-times", &[0]),
     ("file-newer-than-file-p", &[0, 1]),
     ("file-accessible-directory-p", &[0]),
     ("make-symbolic-link", &[1]),
@@ -8109,6 +8114,20 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                     }
                 }));
             }
+            // dispnew.c `Fsleep_for` waits in `wait_reading_process_output`, which
+            // runs the timers that come due meanwhile. They are Lisp, so with any
+            // on `timer-list` the wait is too.
+            "sleep-for" if !args.is_empty() => {
+                let wait = with_host(|h| {
+                    let timers = h.intern("timer-list");
+                    let pending =
+                        matches!(h.raw_global_value(&timers), Ok(l) if !matches!(l, Value::Undef));
+                    pending.then(|| h.intern("--sleep-running-timers--"))
+                });
+                if let Some(wait) = wait {
+                    return call_function(&wait, args);
+                }
+            }
             "maphash" => {
                 if args.len() < 2 {
                     return Err(intrinsic_wrong_nargs(f, args.len()));
@@ -8347,6 +8366,20 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
             "--unwind--" => return intrinsic_unwind(args),
             "--condition-case--" => return intrinsic_condition_case(args),
             "handler-bind-1" => return intrinsic_handler_bind(f, args),
+            // callint.c `Ffuncall_interactively`: `funcall`, except that the frame
+            // it makes answers `called-interactively-p`.
+            "funcall-interactively" => {
+                let (function, rest) = args
+                    .split_first()
+                    .ok_or_else(|| intrinsic_wrong_nargs(f, 0))?;
+                let depth = with_host(|h| {
+                    h.interactive_depths.push(h.eval_depth + 1);
+                    h.interactive_depths.len()
+                });
+                let result = call_function(function, rest);
+                with_host(|h| h.interactive_depths.truncate(depth - 1));
+                return result;
+            }
             // AOP pattern-intercept proceed protocol (elisprs extension). Runs the
             // original command from inside an `around` advice — re-entrant, so it
             // lives here (outside any host borrow), like the other intrinsics.
