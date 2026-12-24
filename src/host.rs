@@ -8137,13 +8137,10 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                             Some(fns) if fns.len() >= 2 => {
                                 Some((sym, fns[0].clone(), fns[1].clone()))
                             }
-                            // `Fmake_hash_table` signals when the name was never
-                            // declared: (error "Invalid hash table test" NAME).
-                            _ => {
-                                return Err(with_host(|h| {
-                                    h.signal_error_with("Invalid hash table test", &sym)
-                                }))
-                            }
+                            // Never declared: make_hash_table_with signals
+                            // (error "Invalid hash table test" NAME) once the
+                            // argument list itself has been validated.
+                            _ => None,
                         }
                     }
                 };

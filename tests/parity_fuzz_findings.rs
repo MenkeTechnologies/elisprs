@@ -1458,6 +1458,7 @@ fn byte_compiled_functions_report_their_arity_template() {
 fn make_hash_table_rejects_a_malformed_argument_list() {
     let err = |src: &str| eval(&format!("(condition-case e {src} (error e))"));
 
+    // Odd count: reported before anything else is looked at.
     assert_eq!(
         err("(make-hash-table 1)"),
         "(error \"Odd number of arguments\")"
@@ -1470,6 +1471,12 @@ fn make_hash_table_rejects_a_malformed_argument_list() {
         err("(make-hash-table 1 2 3)"),
         "(error \"Odd number of arguments\")"
     );
+    assert_eq!(
+        err("(make-hash-table :bogus 1 :size)"),
+        "(error \"Odd number of arguments\")"
+    );
+    // Even count, unknown key: the key is named, wherever it sits and whatever
+    // else is wrong with the list.
     assert_eq!(
         err("(make-hash-table 'foo 1)"),
         "(error \"Invalid keyword argument\" foo)"
@@ -1527,6 +1534,15 @@ fn make_hash_table_rejects_a_malformed_argument_list() {
         "(error \"Invalid hash table test\" zzz)"
     );
 
+    // Values are validated after the scan, test then size then weakness.
+    assert_eq!(
+        err("(make-hash-table :size 'a :test 'key)"),
+        "(error \"Invalid hash table test\" key)"
+    );
+    assert_eq!(
+        err("(make-hash-table :weakness 'bogus :size 'a)"),
+        "(error \"Invalid hash table size\" a)"
+    );
     assert_eq!(
         err("(make-hash-table :size -1)"),
         "(error \"Invalid hash table size\" -1)"
@@ -1547,6 +1563,10 @@ fn make_hash_table_rejects_a_malformed_argument_list() {
 
     // The obsolete keywords are skipped along with their value, not rejected,
     // and every well-formed list still builds a table.
+    assert_eq!(
+        eval("(make-hash-table :rehash-size 2.0 :test 'eq)"),
+        "#s(hash-table test eq)"
+    );
     assert_eq!(
         eval("(make-hash-table :rehash-size 2.0 :test 'eq)"),
         "#s(hash-table test eq)"

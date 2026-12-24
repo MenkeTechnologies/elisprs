@@ -3834,15 +3834,18 @@ pub(crate) fn make_hash_table_with(
     user: Option<(Value, Value, Value)>,
 ) -> R {
     let kw = hash_table_keywords(h, a)?;
-    let test = match &kw.test {
+    let test = match kw.test.as_ref().filter(|v| !is_nil(v)) {
         None => 1u8, // eql default
         Some(v) => match h.sym_name(v).as_deref() {
             Some("eq") => 0,
+            Some("eql") => 1,
             Some("equal") => 2,
-            // A name the caller resolved to a user test; anything else
-            // is `eql` (including the `eql` spelling itself).
-            Some(other) if other != "eql" && user.is_some() => 3,
-            _ => 1,
+            // A name the caller resolved to a user test.
+            Some(_) if user.is_some() => 3,
+            _ => {
+                let v = v.clone();
+                return Err(h.signal_error_arg("Invalid hash table test", &v));
+            }
         },
     };
     // `:size' is the initial allocation, reported back by `hash-table-size'
