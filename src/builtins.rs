@@ -3391,7 +3391,7 @@ fn el_format_pieces(h: &ElispHost, a: &[Value]) -> Result<(String, Vec<FmtField>
                     .map(String::from)
                     .unwrap_or_default()
             }
-            'e' | 'f' | 'g' => {
+            'e'..='g' => {
                 let v = numf(idx)?.1;
                 if v.is_finite() {
                     let raw = match conv {

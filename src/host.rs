@@ -7641,7 +7641,7 @@ fn parse_float_output_format(spec: &str) -> Option<(Option<usize>, char)> {
     let conv_rest = &rest[digits.len()..];
     let mut it = conv_rest.chars();
     let conv = it.next()?;
-    if !matches!(conv, 'e' | 'f' | 'g') || it.next().is_some() {
+    if !matches!(conv, 'e'..='g') || it.next().is_some() {
         return None;
     }
     if digits.is_empty() {
