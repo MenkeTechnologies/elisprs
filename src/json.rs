@@ -420,7 +420,15 @@ fn check_string(h: &mut ElispHost, v: &Value) -> Result<String, String> {
 /// value, optionally surrounded by whitespace; anything after it is
 /// `json-trailing-content`.
 pub(crate) fn json_parse_string(h: &mut ElispHost, a: &[Value]) -> R {
-    let text: Vec<char> = check_string(h, &a[0])?.chars().collect();
+    // A unibyte string is the JSON text's UTF-8 encoding.
+    let text = check_string(h, &a[0])?;
+    let text: Vec<char> = if crate::chars::is_multibyte(&text) {
+        text.chars().collect()
+    } else {
+        crate::chars::from_utf8(&crate::chars::to_bytes(&text))
+            .chars()
+            .collect()
+    };
     let conf = parse_args(h, &a[1..], true)?;
     let mut p = Parser {
         text: &text,
@@ -643,9 +651,11 @@ fn serialize(h: &mut ElispHost, a: &[Value]) -> Result<String, String> {
 }
 
 /// `(json-serialize OBJECT &rest ARGS)`.
+///
+/// The result is a unibyte string, the text encoded as UTF-8.
 pub(crate) fn json_serialize(h: &mut ElispHost, a: &[Value]) -> R {
     let s = serialize(h, a)?;
-    Ok(h.new_string(s))
+    Ok(h.new_string(crate::chars::unibyte_string(s.as_bytes())))
 }
 
 /// `(json-insert OBJECT &rest ARGS)` — insert the serialization at point.

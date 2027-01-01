@@ -6,6 +6,14 @@ All notable changes to elisprs are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **Round 57 parity vs Emacs 31.1** (see BUGS.md): unibyte strings and
+  eight-bit characters; coding systems (`encode-coding-string`,
+  `decode-coding-string`, their region forms, detection, UTF-8, UTF-16, raw
+  text and one-byte charsets, end-of-line conversion); `set-buffer-multibyte`;
+  the VISIT, BEG, END, REPLACE, APPEND and MUSTBENEW arguments of
+  `insert-file-contents` and `write-region` and the coding system they use; an
+  uncaught error exits 255 and `kill-emacs-hook` runs at every exit; abbrev
+  tables survive the script cache; `%s` of a buffer is its name.
 - **Round 53 parity vs Emacs 31.1** (see BUGS.md): type errors carry the
   signalled object as their data; generator.el is bundled (`iter-defun`,
   `iter-lambda`, `iter-next`, `iter-yield-from`, `iter-do`) with

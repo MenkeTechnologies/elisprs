@@ -380,12 +380,7 @@ For example, [?\\C-x ?l] is converted into the string \"C-x l\"."
     (dolist (seq (list prefix keys))
       (let ((items
              (cond ((null seq) nil)
-                   ((stringp seq)
-                    (mapcar (lambda (c)
-                              (if (and (< c 256) (/= 0 (logand c #o200)))
-                                  (logxor c (logior #o200 #x8000000))
-                                c))
-                            (append seq nil)))
+                   ((stringp seq) (keymap--key-events seq))
                    ((vectorp seq) (append seq nil))
                    ((consp seq) seq)
                    (t (signal 'wrong-type-argument (list 'arrayp seq))))))

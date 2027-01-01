@@ -1403,6 +1403,14 @@ node `(elisp)Character Codes' for details."
         (inhibit-file-name-operation 'insert-file-contents))
     (insert-file-contents filename visit beg end replace)))
 
+;;; cl-extra.el
+
+(defun cl-find-class (type)
+    "Return CL class of TYPE.
+
+Call `cl--find-class' to get TYPE's propname `cl--class'"
+  (cl--find-class type))
+
 ;;; simple.el
 
 (defvar region-insert-function
@@ -2054,13 +2062,6 @@ newlines."
       (delete-file error-file))
     exit-status))
 
-
-(defun set-buffer-multibyte (flag)
-  "Set the multibyte flag of the current buffer to FLAG."
-  ;; buffer.c. Buffers are multibyte here; an all-ASCII text is the same either way.
-  (unless (or flag (not (string-match-p "[^[:ascii:]]" (buffer-string))))
-    (error "Unibyte buffers are not supported"))
-  flag)
 
 ;; keyboard.c.
 (defvar menu-bar-final-items nil

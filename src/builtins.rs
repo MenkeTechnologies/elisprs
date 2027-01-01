@@ -2,6 +2,8 @@
 //! ~irreducible core; the large derived surface (caar.., seq-*, cl-*, alist
 //! helpers) will be defined in an elisp prelude on top of these.
 
+use crate::chars;
+use crate::coding;
 use crate::host::{
     bigint_to_f64, num_cmp, CharTable, CtAscii, CtSlot, ElHashTable, ElispHost, MatchData, Num,
     Obj, Resolved,
@@ -15,7 +17,7 @@ use std::rc::Rc;
 
 type R = Result<Value, String>;
 
-fn nil_or(b: bool) -> Value {
+pub(crate) fn nil_or(b: bool) -> Value {
     if b {
         Value::Bool(true)
     } else {
@@ -71,14 +73,14 @@ fn as_int(h: &ElispHost, v: &Value) -> Result<i64, String> {
 }
 /// The string value of `v`, or Emacs's `(wrong-type-argument stringp X)` — with
 /// X printed as `prin1` would, never as the raw heap handle the value carries.
-fn as_string(h: &ElispHost, v: &Value) -> Result<String, String> {
+pub(crate) fn as_string(h: &ElispHost, v: &Value) -> Result<String, String> {
     match h.str_text(v) {
         Some(s) => Ok(s.to_string()),
         None => Err(format!("wrong-type-argument: stringp {}", h.print(v, true))),
     }
 }
 /// Strict integer accessor signalling `integerp` (for `ash`/`lsh`/`lognot`/`logcount`).
-fn as_integer(h: &ElispHost, v: &Value) -> Result<i64, String> {
+pub(crate) fn as_integer(h: &ElispHost, v: &Value) -> Result<i64, String> {
     match v {
         Value::Int(n) => Ok(*n),
         _ => Err(format!(
@@ -141,7 +143,7 @@ fn check_array_len(n: i64) -> Result<usize, String> {
 /// `CHECK_FIXNUM` under a caller-chosen predicate name: a float, a bignum, a
 /// marker and a string are all rejected. `forward-char`/`backward-char` name
 /// `fixnump`, where the shared `as_int` accessor would have said `integerp`.
-fn as_fixnum_named(h: &mut ElispHost, v: &Value, pred: &str) -> Result<i64, String> {
+pub(crate) fn as_fixnum_named(h: &mut ElispHost, v: &Value, pred: &str) -> Result<i64, String> {
     match v {
         Value::Int(n) => Ok(*n),
         _ => Err(h.signal_wrong_type(pred, v)),
@@ -658,7 +660,11 @@ fn append_fn(h: &mut ElispHost, a: &[Value]) -> R {
             continue;
         }
         match h.str_text(v) {
-            Some(s) => out.extend(s.chars().map(|c| Value::Int(c as i64)).collect::<Vec<_>>()),
+            Some(s) => out.extend(
+                s.chars()
+                    .map(|c| Value::Int(i64::from(chars::code(c))))
+                    .collect::<Vec<_>>(),
+            ),
             None => match h.obj(v) {
                 Some(Obj::Vector(items)) => out.extend(items.clone()),
                 _ => out.extend(h.seq_vec_checked(v)?),
@@ -785,7 +791,7 @@ fn case_fold(h: &mut ElispHost, a: &[Value], upper: bool) -> R {
 /// `upcase-initials` in the prelude are its only callers.
 fn char_titlecase(h: &mut ElispHost, a: &[Value]) -> R {
     match &a[0] {
-        Value::Int(c) if (0..=0x3F_FFFF).contains(c) => match char::from_u32(*c as u32) {
+        Value::Int(c) if (0..=0x3F_FFFF).contains(c) => match chars::from_code(*c as u32) {
             Some(ch) => Ok(h.new_string(titlecase_str(ch))),
             // A code point with no scalar value (a surrogate) has no case.
             None => Ok(h.new_string(String::new())),
@@ -1698,7 +1704,7 @@ fn aref(h: &mut ElispHost, a: &[Value]) -> R {
         _ => match h.str_text(&a[0]) {
             Some(s) => get(s.chars().count())
                 .and_then(|i| s.chars().nth(i))
-                .map(|c| Value::Int(c as i64))
+                .map(|c| Value::Int(i64::from(chars::code(c))))
                 .ok_or_else(|| oor(h)),
             None => Err(h.signal_wrong_type("arrayp", &a[0])),
         },
@@ -1768,8 +1774,7 @@ fn aset(h: &mut ElispHost, a: &[Value]) -> R {
         if i >= chars.len() {
             return Err(format!("args-out-of-range: {} {idx}", h.print(&a[0], true)));
         }
-        let c = as_char(h, &a[2])?;
-        chars[i] = char::from_u32(c).unwrap_or('\u{fffd}');
+        chars[i] = string_element(h, &a[0], &a[2])?;
         let text: String = chars.into_iter().collect();
         h.set_string_text(&a[0], text);
         return Ok(a[2].clone());
@@ -1778,14 +1783,30 @@ fn aset(h: &mut ElispHost, a: &[Value]) -> R {
     // `(wrong-type-argument arrayp 5)`, never a bare `(wrong-type-argument arrayp)`.
     Err(h.signal_wrong_type("arrayp", &a[0]))
 }
+/// VAL as an element of STRING for `aset` and `fillarray`. A unibyte string
+/// holds bytes, so it takes a code below 256 as one; an ASCII-only string is
+/// unibyte unless the character needs more (data.c `Faset`).
+fn string_element(h: &mut ElispHost, string: &Value, val: &Value) -> Result<char, String> {
+    let code = as_char(h, val)?;
+    let text = h.str_text(string).expect("checked stringp");
+    if !chars::is_multibyte(text) {
+        if let Ok(b) = u8::try_from(code) {
+            return Ok(chars::unibyte_char(b));
+        }
+        if !text.is_ascii() {
+            return Err("error: Attempt to store non-byte value into unibyte string".to_string());
+        }
+    }
+    Ok(chars::from_code(code).unwrap_or('\u{fffd}'))
+}
+
 /// `(fillarray ARRAY ITEM)` — set every element of ARRAY to ITEM, in place.
 /// ARRAY may be a vector or a string; for a string ITEM must be a character
 /// (`(fillarray (copy-sequence "ab") ?z)` leaves `"zz"`).
 fn fillarray(h: &mut ElispHost, a: &[Value]) -> R {
     if h.is_string(&a[0]) {
         let n = h.str_text(&a[0]).expect("checked stringp").chars().count();
-        let c = as_char(h, &a[1])?;
-        let ch = char::from_u32(c).unwrap_or('\u{fffd}');
+        let ch = string_element(h, &a[0], &a[1])?;
         let text: String = std::iter::repeat_n(ch, n).collect();
         h.set_string_text(&a[0], text);
         return Ok(a[0].clone());
@@ -1825,7 +1846,7 @@ fn store_substring(h: &mut ElispHost, a: &[Value]) -> R {
     let idx = as_int(h, &a[1])?;
     let incoming: Vec<char> = match h.str_text(&a[2]) {
         Some(s) => s.chars().collect(),
-        None => vec![char::from_u32(as_char(h, &a[2])?).unwrap_or('\u{fffd}')],
+        None => vec![chars::from_code(as_char(h, &a[2])?).unwrap_or('\u{fffd}')],
     };
     for (k, c) in incoming.into_iter().enumerate() {
         let pos = idx + k as i64;
@@ -2334,13 +2355,26 @@ pub(crate) fn print_dest(h: &ElispHost, pcf: Option<&Value>) -> Result<PrintDest
 /// marker: the text goes in at the insertion position, the marker ends after
 /// it, the target buffer's point moves with the insertion, and the current
 /// buffer is restored).
+/// Printed text as it goes into a buffer, a raw byte as its octal escape
+/// (print.c `print_string` and `printchar`, by way of the ` prin1' buffer).
+fn printed_chars(s: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        match chars::raw_byte(c) {
+            Some(b) => out.extend(format!("\\{b:o}").chars()),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn print_to(h: &mut ElispHost, dest: &PrintDest, s: &str) -> Result<(), String> {
     match dest {
         PrintDest::Stdout => h.emit(s),
         PrintDest::Buffer(idx) => {
             let old = h.current;
             h.current = *idx;
-            h.cur_insert(s.chars().collect(), true);
+            h.cur_insert(printed_chars(s), true);
             h.current = old;
         }
         PrintDest::Marker(mv) => {
@@ -2365,8 +2399,9 @@ pub(crate) fn print_to(h: &mut ElispHost, dest: &PrintDest, s: &str) -> Result<(
                 );
             }
             h.cur_buf().point = pos;
-            let n = s.chars().count();
-            h.cur_insert(s.chars().collect(), true);
+            let text = printed_chars(s);
+            let n = text.len();
+            h.cur_insert(text, true);
             m.borrow_mut().pos = pos + n;
             h.cur_buf().point = if old_point >= pos {
                 old_point + n
@@ -2397,7 +2432,7 @@ pub(crate) fn print_text(
         "terpri" => "\n".to_string(),
         "write-char" if !a.is_empty() => {
             let c = write_char_code(h, &a[0])?;
-            char::from_u32(c).unwrap_or('\u{fffd}').to_string()
+            chars::from_code(c).unwrap_or('\u{fffd}').to_string()
         }
         _ => return Ok(None),
     }))
@@ -2481,7 +2516,7 @@ fn write_char_fn(h: &mut ElispHost, a: &[Value]) -> R {
     print_to(
         h,
         &dest,
-        &char::from_u32(c).unwrap_or('\u{fffd}').to_string(),
+        &chars::from_code(c).unwrap_or('\u{fffd}').to_string(),
     )?;
     Ok(a[0].clone())
 }
@@ -2672,7 +2707,10 @@ fn concat_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let push_char = |h: &ElispHost, out: &mut String, it: &Value| -> Result<(), String> {
         match it {
             Value::Int(c) if (0..=0x3F_FFFF).contains(c) => {
-                out.push(char::from_u32(*c as u32).unwrap_or('\u{FFFD}'));
+                // An eight-bit character alone does not make the result
+                // multibyte (fns.c `concat_to_string`).
+                let c = chars::from_code(*c as u32).unwrap_or('\u{FFFD}');
+                out.push(chars::raw_byte(c).map_or(c, chars::unibyte_char));
                 Ok(())
             }
             _ => Err(format!(
@@ -3001,6 +3039,7 @@ fn apply_sign(body: String, spec: &FmtSpec) -> String {
 /// `(string-width "a\t")` => `9` confirms.
 pub fn char_display_width(c: u32) -> usize {
     match c {
+        0x3F_FF80..=0x3F_FFFF => 4,   // a raw byte displays as `\ooo`
         0x0A => 0,                    // newline occupies no columns
         0x09 => 8,                    // tab-width
         0..=0x1F | 0x7F => 2,         // control chars display as `^X`
@@ -3026,7 +3065,7 @@ pub fn char_display_width(c: u32) -> usize {
 
 /// A string's width in display columns (Emacs's `string-width`).
 pub fn string_display_width(s: &str) -> usize {
-    s.chars().map(|c| char_display_width(c as u32)).sum()
+    s.chars().map(|c| char_display_width(chars::code(c))).sum()
 }
 
 /// The longest prefix of `s` whose display width is at most `cols`.
@@ -3039,7 +3078,7 @@ fn truncate_to_columns(s: &str, cols: usize) -> String {
     let mut used = 0;
     let mut out = String::new();
     for c in s.chars() {
-        let w = char_display_width(c as u32);
+        let w = char_display_width(chars::code(c));
         if used + w > cols {
             break;
         }
@@ -3348,7 +3387,7 @@ fn el_format_pieces(h: &ElispHost, a: &[Value]) -> Result<(String, Vec<FmtField>
                 if !(0..=0x3F_FFFF).contains(&i) {
                     return Err(format!("wrong-type-argument: characterp {i}"));
                 }
-                char::from_u32(i as u32)
+                chars::from_code(i as u32)
                     .map(String::from)
                     .unwrap_or_default()
             }
@@ -3554,7 +3593,9 @@ fn message_fn(h: &mut ElispHost, a: &[Value]) -> R {
     }
     match text {
         Some(s) => {
-            eprintln!("{s}");
+            use std::io::Write;
+            let line = [&*chars::to_bytes(&s), b"\n"].concat();
+            let _ = std::io::stderr().write_all(&line);
             Ok(h.new_string(s))
         }
         None => {
@@ -4387,20 +4428,24 @@ fn string_join(h: &mut ElispHost, a: &[Value]) -> R {
 }
 fn char_to_string(h: &mut ElispHost, a: &[Value]) -> R {
     let n = as_char(h, &a[0])?;
-    Ok(h.new_string(char::from_u32(n).map(|c| c.to_string()).unwrap_or_default()))
+    Ok(h.new_string(
+        chars::from_code(n)
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
+    ))
 }
 fn string_to_char(h: &mut ElispHost, a: &[Value]) -> R {
     Ok(Value::Int(
         as_string(h, &a[0])?
             .chars()
             .next()
-            .map(|c| c as i64)
+            .map(|c| i64::from(chars::code(c)))
             .unwrap_or(0),
     ))
 }
 fn make_string(h: &mut ElispHost, a: &[Value]) -> R {
     let n = check_array_len_val(h, &a[0])?;
-    let c = char::from_u32(as_char(h, &a[1])?).unwrap_or(' ');
+    let c = chars::from_code(as_char(h, &a[1])?).unwrap_or(' ');
     // Fallible allocation, as in `make_vector`: `n * len_utf8` may overflow
     // `usize` or exceed available memory. Emacs signals a plain `error` rather
     // than aborting the process, so reserve up front and map failure to it.
@@ -4424,7 +4469,7 @@ fn string_fn(h: &mut ElispHost, a: &[Value]) -> R {
     let mut s = String::new();
     for v in a {
         let c = as_char(h, v)?;
-        if let Some(c) = char::from_u32(c) {
+        if let Some(c) = chars::from_code(c) {
             s.push(c);
         }
     }
@@ -4433,10 +4478,11 @@ fn string_fn(h: &mut ElispHost, a: &[Value]) -> R {
 fn string_to_list(h: &mut ElispHost, a: &[Value]) -> R {
     // Emacs defines this as `(append STRING nil)`, so it accepts any sequence and
     // signals `sequencep` — not `stringp` — on anything else.
-    match h
-        .str_text(&a[0])
-        .map(|st| st.chars().map(|c| Value::Int(c as i64)).collect())
-    {
+    match h.str_text(&a[0]).map(|st| {
+        st.chars()
+            .map(|c| Value::Int(i64::from(chars::code(c))))
+            .collect()
+    }) {
         Some(items) => Ok(h.list_from(items)),
         None => match h.seq_vec(&a[0]) {
             Some(items) => Ok(h.list_from(items)),
@@ -6156,7 +6202,7 @@ fn char_equal(h: &mut ElispHost, a: &[Value]) -> R {
     }
     // With case-fold-search (default t), compare case-insensitively.
     if case_fold_search(h) {
-        if let (Some(x), Some(y)) = (char::from_u32(c1 as u32), char::from_u32(c2 as u32)) {
+        if let (Some(x), Some(y)) = (chars::from_code(c1 as u32), chars::from_code(c2 as u32)) {
             let eq = x.to_lowercase().eq(y.to_lowercase());
             return Ok(nil_or(eq));
         }
@@ -6302,7 +6348,7 @@ fn special_form_p(h: &mut ElispHost, a: &[Value]) -> R {
     Ok(nil_or(ok))
 }
 fn char_uppercase_p(h: &mut ElispHost, a: &[Value]) -> R {
-    let c = char::from_u32(as_int(h, &a[0])? as u32);
+    let c = chars::from_code(as_int(h, &a[0])? as u32);
     Ok(nil_or(c.is_some_and(|c| c.is_uppercase())))
 }
 /// `(string-distance S1 S2 &optional BYTECOMPARE)` — Levenshtein edit distance.
@@ -6346,10 +6392,11 @@ fn vconcat_fn(h: &mut ElispHost, a: &[Value]) -> R {
         }
         match h.obj(v) {
             Some(Obj::Vector(items)) => out.extend(items.clone()),
-            _ => match h
-                .str_text(v)
-                .map(|s| s.chars().map(|c| Value::Int(c as i64)).collect::<Vec<_>>())
-            {
+            _ => match h.str_text(v).map(|s| {
+                s.chars()
+                    .map(|c| Value::Int(i64::from(chars::code(c))))
+                    .collect::<Vec<_>>()
+            }) {
                 Some(chars) => out.extend(chars),
                 // Fvconcat's list walk names a dotted TAIL with listp
                 // ((vconcat '(t . 9)) => listp 9) and a non-sequence with
@@ -6775,22 +6822,34 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 /// The string argument's bytes between optional char START/END.
-fn hash_input(h: &mut ElispHost, a: &[Value], obj_idx: usize) -> Result<Vec<u8>, String> {
+fn hash_input(
+    h: &mut ElispHost,
+    a: &[Value],
+    obj_idx: usize,
+    takes_coding: bool,
+) -> Result<Vec<u8>, String> {
     // Emacs's `secure_hash` accepts a string or a buffer and rejects anything
     // else with `xsignal2 (Qerror, "Invalid object argument", OBJECT)` — a plain
     // `error` carrying the object beside the message, not the
     // `wrong-type-argument` a string accessor reports.
-    let s = match as_string(h, &a[obj_idx]) {
-        Ok(s) => s,
-        Err(_) => {
-            let v = a[obj_idx].clone();
-            return Err(h.signal_error_with("Invalid object argument", &v));
-        }
+    let object = a[obj_idx].clone();
+    if let Some(Obj::Buffer(slot)) = h.obj(&object) {
+        let slot = *slot;
+        return hash_buffer_input(h, slot, a, obj_idx);
+    }
+    let Ok(s) = as_string(h, &object) else {
+        return Err(h.signal_error_with("Invalid object argument", &object));
     };
     // START and END index the *encoded bytes*, not the characters: Emacs hashes
     // the string's byte representation, so `(md5 "αβγ" 0 3)` covers three of its
     // six UTF-8 bytes and is NOT the whole three-character string.
-    let bytes = s.as_bytes();
+    // A multibyte string is encoded first, with CODING-SYSTEM if given.
+    let bytes = match a.get(obj_idx + 3) {
+        Some(coding) if takes_coding && !is_nil(coding) && chars::is_multibyte(&s) => {
+            coding::encode_output(h, &s, &coding.clone())?
+        }
+        _ => chars::to_bytes(&s).into_owned(),
+    };
     let len = bytes.len() as i64;
     let idx = |h: &mut ElispHost, v: &Value| -> Result<i64, String> {
         // A float index is `(wrong-type-argument integerp F)` — `as_int` would
@@ -6827,12 +6886,34 @@ fn hash_input(h: &mut ElispHost, a: &[Value], obj_idx: usize) -> Result<Vec<u8>,
     }
     Ok(bytes[start as usize..end as usize].to_vec())
 }
+/// The buffer half of `extract_data_from_object`: START and END are positions
+/// in the accessible portion of the buffer, in either order.
+fn hash_buffer_input(
+    h: &mut ElispHost,
+    slot: usize,
+    a: &[Value],
+    obj_idx: usize,
+) -> Result<Vec<u8>, String> {
+    let (begv, zv) = (h.buffers[slot].begv as i64, h.buffers[slot].zv as i64);
+    let arg = |i: usize| a.get(obj_idx + i).filter(|v| !is_nil(v)).cloned();
+    let start = arg(1).map_or(Ok(begv), |v| fix_position(h, &v))?;
+    let end = arg(2).map_or(Ok(zv), |v| fix_position(h, &v))?;
+    let (from, to) = (start.min(end), start.max(end));
+    if from < begv || to > zv {
+        let data = vec![Value::Int(start), Value::Int(end)];
+        return Err(signal_with_data(h, "args-out-of-range", data));
+    }
+    let text: String = h.buffers[slot].text[from as usize - 1..to as usize - 1]
+        .iter()
+        .collect();
+    Ok(chars::to_bytes(&text).into_owned())
+}
 fn sha1_fn(h: &mut ElispHost, a: &[Value]) -> R {
-    let digest = to_hex(&sha1_bytes(&hash_input(h, a, 0)?));
+    let digest = to_hex(&sha1_bytes(&hash_input(h, a, 0, false)?));
     Ok(h.new_string(digest))
 }
 fn md5_fn(h: &mut ElispHost, a: &[Value]) -> R {
-    let digest = to_hex(&md5_bytes(&hash_input(h, a, 0)?));
+    let digest = to_hex(&md5_bytes(&hash_input(h, a, 0, true)?));
     Ok(h.new_string(digest))
 }
 /// `(secure-hash ALGORITHM OBJECT &optional START END BINARY)`.
@@ -6842,7 +6923,7 @@ fn secure_hash(h: &mut ElispHost, a: &[Value]) -> R {
         .sym_name(&a[0])
         .or_else(|| as_string(h, &a[0]).ok())
         .unwrap_or_default();
-    let bytes = hash_input(h, a, 1)?;
+    let bytes = hash_input(h, a, 1, false)?;
     let digest = match algo.as_str() {
         "md5" => md5_bytes(&bytes),
         "sha1" => sha1_bytes(&bytes),
@@ -6856,7 +6937,7 @@ fn secure_hash(h: &mut ElispHost, a: &[Value]) -> R {
     };
     // BINARY (4th optional, index 4): return the raw bytes as a string.
     if a.get(4).is_some_and(|v| !is_nil(v)) {
-        Ok(h.new_string(digest.iter().map(|&b| b as char).collect::<String>()))
+        Ok(h.new_string(chars::unibyte_string(&digest)))
     } else {
         Ok(h.new_string(to_hex(&digest)))
     }
@@ -6992,24 +7073,19 @@ fn b64_decode(input: &str, url: bool) -> Result<Vec<u8>, String> {
 
 /// The bytes Emacs's base64 encoders see for STRING.
 ///
-/// Emacs encodes a *unibyte* string one byte per character and refuses a
-/// multibyte one outright (`error ("Multibyte character in data for base64
-/// encoding")`), so the input's characters are the bytes — not their UTF-8
-/// expansion, which is what `str::as_bytes` yields and which made
-/// `(base64-encode-string "\303\251")` answer `"w4PCqQ=="` where Emacs answers
-/// `"w6k="`.
+/// `base64_encode_1`: a raw byte is itself, in a unibyte string or a multibyte
+/// one, and any other non-ASCII character is refused.
 fn b64_input_bytes(s: &str) -> Result<Vec<u8>, String> {
     s.chars()
-        .map(|c| {
-            u8::try_from(c as u32)
-                .map_err(|_| "error: Multibyte character in data for base64 encoding".to_string())
+        .map(|c| match chars::raw_byte(c) {
+            Some(b) => Ok(b),
+            None if c.is_ascii() => Ok(c as u8),
+            None => Err("error: Multibyte character in data for base64 encoding".to_string()),
         })
         .collect()
 }
-/// Render decoded bytes as a string with each byte a char 0–255 (unibyte-ish).
 fn bytes_to_str(h: &mut ElispHost, bytes: &[u8]) -> Value {
-    let text = bytes.iter().map(|&b| b as char).collect::<String>();
-    h.new_string(text)
+    h.new_string(chars::unibyte_string(bytes))
 }
 fn base64_encode_string(h: &mut ElispHost, a: &[Value]) -> R {
     let raw = b64_encode(&b64_input_bytes(&as_string(h, &a[0])?)?, B64_STD, true);
@@ -7048,7 +7124,7 @@ fn url_hexify_string(h: &mut ElispHost, a: &[Value]) -> R {
                 .ok_or_else(|| h.signal_wrong_type("sequencep", v))?;
             let mut acc = String::new();
             for it in &items {
-                match char::from_u32(as_char(h, it)?) {
+                match chars::from_code(as_char(h, it)?) {
                     Some(c) => acc.push(c),
                     None => return Err(h.signal_wrong_type("characterp", it)),
                 }
@@ -7057,7 +7133,7 @@ fn url_hexify_string(h: &mut ElispHost, a: &[Value]) -> R {
         }
     };
     let mut out = String::new();
-    for b in src.as_bytes() {
+    for b in chars::to_bytes(&src).iter() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(*b as char);
         } else {
@@ -7066,33 +7142,33 @@ fn url_hexify_string(h: &mut ElispHost, a: &[Value]) -> R {
     }
     Ok(h.new_string(out))
 }
-/// `(url-unhex-string STRING)` — decode `%XX` escapes.
+/// `(url-unhex-string STR &optional ALLOW-NEWLINES)` (url-util.el). An escape
+/// names one byte, which stays one: decoding is the caller's. A newline or
+/// carriage return decodes to a space unless ALLOW-NEWLINES. A STR without
+/// escapes stays as it is, non-ASCII characters included.
 fn url_unhex_string(h: &mut ElispHost, a: &[Value]) -> R {
-    let s = as_string(h, &a[0])?;
-    // Character-wise, not byte-wise: only `%XX` names a byte; every other
-    // character is copied through as itself. Walking the UTF-8 bytes expanded
-    // each non-ASCII character into its encoding, so `(url-unhex-string "αβγ")`
-    // — which contains no escape at all — came back six characters long.
-    let chars: Vec<char> = s.chars().collect();
-    let hex = |c: char| c.is_ascii_hexdigit();
-    let mut out = String::with_capacity(s.len());
+    if is_nil(&a[0]) {
+        return Ok(h.new_string(""));
+    }
+    let chars: Vec<char> = as_string(h, &a[0])?.chars().collect();
+    let allow_newlines = a.get(1).is_some_and(|v| !is_nil(v));
+    let hex = |i: usize| chars.get(i).and_then(|c| c.to_digit(16));
+    let mut out = String::with_capacity(chars.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '%' && i + 2 < chars.len() && hex(chars[i + 1]) && hex(chars[i + 2]) {
-            let pair: String = chars[i + 1..i + 3].iter().collect();
-            if let Ok(v) = u8::from_str_radix(&pair, 16) {
-                // An escape names one *byte*, and it stays one byte: Emacs hands
-                // the raw bytes back and leaves decoding to the caller, so
-                // `(url-unhex-string "%CE%B1")` is two characters (206 177), not
-                // the one character those bytes happen to spell in UTF-8.
-                // Re-assembling them made it answer `(945)`, with length 1.
-                out.push(v as char);
+        match (chars[i], hex(i + 1), hex(i + 2)) {
+            ('%', Some(hi), Some(lo)) => {
+                out.push(match (hi * 16 + lo) as u8 {
+                    b'\n' | b'\r' if !allow_newlines => ' ',
+                    byte => chars::unibyte_char(byte),
+                });
                 i += 3;
-                continue;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
             }
         }
-        out.push(chars[i]);
-        i += 1;
     }
     Ok(h.new_string(out))
 }
@@ -7236,7 +7312,7 @@ fn text_char_description(h: &mut ElispHost, a: &[Value]) -> R {
         Ok(h.new_string(s))
     } else {
         Ok(h.new_string(
-            char::from_u32(c as u32)
+            chars::from_code(c as u32)
                 .map(|c| c.to_string())
                 .unwrap_or_default(),
         ))
@@ -7474,7 +7550,7 @@ fn read_from_minibuffer(h: &mut ElispHost, a: &[Value]) -> R {
         let msg = h.new_string("Error reading from stdin");
         return Err(signal_with_data(h, "end-of-file", vec![msg]));
     }
-    let text = String::from_utf8_lossy(&line).into_owned();
+    let text = chars::from_utf8(&line);
     if a.get(3).is_none_or(is_nil) {
         return Ok(h.new_string(text));
     }
@@ -7542,7 +7618,7 @@ fn read_string(h: &mut ElispHost, a: &[Value]) -> R {
 
 /// Signal `(SYMBOL . DATA)`: the error string a subr returns plus the error
 /// object `condition-case` binds (eval.c `xsignal`).
-fn signal_with_data(h: &mut ElispHost, symbol: &str, data: Vec<Value>) -> String {
+pub(crate) fn signal_with_data(h: &mut ElispHost, symbol: &str, data: Vec<Value>) -> String {
     let data = h.list_from(data);
     let msg = format!("{symbol}: {}", h.print(&data, true));
     let sym = h.intern(symbol);
@@ -7653,12 +7729,14 @@ fn compare_strings(h: &mut ElispHost, a: &[Value]) -> R {
     let ignore_case = a.get(6).is_some_and(|v| !is_nil(v));
     let sub1 = &s1[start1..end1];
     let sub2 = &s2[start2..end2];
+    // A byte of a unibyte string compares as its eight-bit character.
     let fold = |c: char| {
-        if ignore_case {
+        let c = chars::raw_byte(c).map_or(c, chars::eight_bit_char);
+        chars::code(if ignore_case {
             c.to_lowercase().next().unwrap_or(c)
         } else {
             c
-        }
+        })
     };
     let n = sub1.len().min(sub2.len());
     for i in 0..n {
@@ -8099,7 +8177,7 @@ fn fmt_time_string(
 ) -> Result<Value, String> {
     let bytes = crate::strftime::format(fmt.as_bytes(), tm, secs, nanos)
         .map_err(|_| crate::timefns::overflow())?;
-    Ok(h.new_string(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(h.new_string(chars::from_utf8(&bytes)))
 }
 
 fn float_time(h: &mut ElispHost, a: &[Value]) -> R {
@@ -8358,7 +8436,7 @@ fn env_lookup(entries: &[String], var: &str) -> Option<Option<String>> {
 }
 
 /// The value of the global variable NAME, nil when it is void.
-fn symbol_value_or_nil(h: &mut ElispHost, name: &str) -> Value {
+pub(crate) fn symbol_value_or_nil(h: &mut ElispHost, name: &str) -> Value {
     let sym = h.intern(name);
     h.get_value(&sym).unwrap_or(Value::Undef)
 }
@@ -8916,7 +8994,12 @@ pub(crate) fn report_file_errno(
 /// host.rs) names. A quoted name "/:..." is the file it quotes, as
 /// files.el's `file-name-non-special` handler hands it to the primitive.
 fn fs_expand(s: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(remove_slash_colon(s))
+    std::path::PathBuf::from(os_string(remove_slash_colon(s)))
+}
+/// S as the system takes it, with raw bytes as themselves.
+fn os_string(s: &str) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(chars::to_bytes(s).into_owned())
 }
 /// callproc.c / files.el `remove_slash_colon`: "/:" is "/", "/:REST" is REST.
 fn remove_slash_colon(s: &str) -> &str {
@@ -9723,7 +9806,9 @@ fn insert_chars(h: &ElispHost, v: &Value) -> Result<Vec<char>, String> {
         return Ok(s.chars().collect());
     }
     match v {
-        Value::Int(n) => Ok(vec![char::from_u32(*n as u32).unwrap_or('\u{fffd}')]),
+        // `general_insert_function`: into a unibyte buffer a code goes as the
+        // byte `CHAR_TO_BYTE8` makes of it, which `cur_insert` sees to.
+        Value::Int(n) => Ok(vec![chars::from_code(*n as u32).unwrap_or('\u{fffd}')]),
         _ => Err(format!(
             "wrong-type-argument: char-or-string-p {}",
             h.print(v, true)
@@ -9800,8 +9885,8 @@ fn position_bytes(h: &mut ElispHost, a: &[Value]) -> R {
     if !(1 <= pos && pos <= text.len() as i64 + 1) {
         return Ok(Value::Undef);
     }
-    let bytes: usize = text[..pos as usize - 1].iter().map(|c| c.len_utf8()).sum();
-    Ok(Value::Int(bytes as i64 + 1))
+    let before: String = text[..pos as usize - 1].iter().collect();
+    Ok(Value::Int(chars::byte_len(&before) as i64 + 1))
 }
 /// `(byte-to-position BYTEPOS)` (editfns.c): the character position whose
 /// bytes include BYTEPOS, or nil outside the whole buffer.
@@ -9812,7 +9897,7 @@ fn byte_to_position(h: &mut ElispHost, a: &[Value]) -> R {
     }
     let mut byte = 1i64;
     for (i, c) in h.cur_buf_ref().text.iter().enumerate() {
-        let next = byte + c.len_utf8() as i64;
+        let next = byte + chars::byte_len(c.encode_utf8(&mut [0; 4])) as i64;
         if want < next {
             return Ok(Value::Int(i as i64 + 1));
         }
@@ -9910,7 +9995,7 @@ fn char_after(h: &mut ElispHost, a: &[Value]) -> R {
     let pos = arg.unwrap_or(buf.point as i64);
     // Only positions inside the accessible region `[begv, zv)` hold a char.
     Ok(if pos >= buf.begv as i64 && pos < buf.zv as i64 {
-        Value::Int(buf.text[pos as usize - 1] as i64)
+        Value::Int(i64::from(chars::code(buf.text[pos as usize - 1])))
     } else {
         Value::Undef
     })
@@ -10547,7 +10632,7 @@ fn propertize_fn(h: &mut ElispHost, a: &[Value]) -> R {
 /// position. A bignum is accepted and pinned to the fixnum range in its
 /// direction, so it reaches the caller's range check and is reported there as
 /// out of range rather than as the wrong type.
-fn fix_position(h: &mut ElispHost, v: &Value) -> Result<i64, String> {
+pub(crate) fn fix_position(h: &mut ElispHost, v: &Value) -> Result<i64, String> {
     if let Some(Obj::Bignum(b)) = h.obj(v) {
         return Ok(if b.sign() == num_bigint::Sign::Minus {
             -MOST_POSITIVE_FIXNUM - 1
@@ -10591,18 +10676,31 @@ pub(crate) fn delete_region(h: &mut ElispHost, a: &[Value]) -> R {
     h.cur_delete(lo, hi);
     Ok(Value::Undef)
 }
-fn insert_file_contents(h: &mut ElispHost, a: &[Value]) -> R {
-    let raw = as_string(h, &a[0])?;
-    let mut file = std::fs::File::open(fs_expand(&raw))
-        .map_err(|e| report_file_errno(h, "Opening input file", &[&raw], &e))?;
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut file, &mut content)
-        .map_err(|e| report_file_errno(h, "Read error", &[&raw], &e))?;
-    let chars: Vec<char> = content.chars().collect();
-    let n = chars.len() as i64;
-    h.cur_insert(chars, false); // leaves point at the beginning of the inserted text
-    let raw = h.new_string(raw);
-    Ok(h.list_from(vec![raw, Value::Int(n)]))
+/// `(--file-bytes-- FILE BEG END)`: the bytes of FILE as a unibyte string, for
+/// `insert-file-contents`. BEG and END are byte offsets.
+fn file_bytes(h: &mut ElispHost, a: &[Value]) -> R {
+    use std::io::{Read, Seek, SeekFrom};
+    let name = as_string(h, &a[0])?;
+    let mut offset = |i: usize| match a.get(i) {
+        Some(v) if !is_nil(v) => match v {
+            Value::Int(n) if *n >= 0 => Ok(Some(*n as u64)),
+            _ => Err(h.signal_wrong_type("file-offset", v)),
+        },
+        _ => Ok(None),
+    };
+    let (beg, end) = (offset(1)?.unwrap_or(0), offset(2)?);
+    let mut file = std::fs::File::open(fs_expand(&name))
+        .map_err(|e| report_file_errno(h, "Opening input file", &[&name], &e))?;
+    let mut bytes = Vec::new();
+    let read = (|| {
+        if beg > 0 {
+            file.seek(SeekFrom::Start(beg))?;
+        }
+        let len = end.map_or(u64::MAX, |end| end.saturating_sub(beg));
+        file.take(len).read_to_end(&mut bytes)
+    })();
+    read.map_err(|e| report_file_errno(h, "Read error", &[&name], &e))?;
+    Ok(h.new_string(chars::unibyte_string(&bytes)))
 }
 
 // ── buffer motion ──
@@ -11473,44 +11571,32 @@ fn previous_overlay_change(h: &mut ElispHost, a: &[Value]) -> R {
 }
 
 // ── filesystem writes / mutations ──
-fn write_region(h: &mut ElispHost, a: &[Value]) -> R {
-    let append = a.get(3).is_some_and(|v| !is_nil(v));
-    // START may be a string (write it directly) or a buffer position.
-    let content: String = match h.str_text(&a[0]).map(str::to_string) {
-        Some(s) => s,
-        None => {
-            let len = h.cur_buf_ref().text.len() as i64;
-            // A nil START is the whole buffer, whatever END says.
-            let whole = is_nil(&a[0]);
-            let s = if whole {
-                1
-            } else {
-                as_int(h, &a[0])?.clamp(1, len + 1)
-            };
-            let e = match a.get(1).filter(|_| !whole) {
-                Some(v) if !is_nil(v) => as_int(h, v)?.clamp(1, len + 1),
-                _ => len + 1,
-            };
-            let buf = h.cur_buf();
-            let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-            buf.text[(lo - 1) as usize..(hi - 1) as usize]
-                .iter()
-                .collect()
-        }
+/// `(--write-file-bytes-- BYTES FILE APPEND EXCL)`: the write of
+/// `write-region`. A number for APPEND is the offset to write at, which leaves
+/// the rest of the file; EXCL refuses a file that exists.
+fn write_file_bytes(h: &mut ElispHost, a: &[Value]) -> R {
+    use std::io::{Seek, SeekFrom, Write};
+    let text = as_string(h, &a[0])?;
+    let name = as_string(h, &a[1])?;
+    let offset = match a[2] {
+        Value::Int(n) => Some(n as u64),
+        _ => None,
     };
-    let filename = as_string(h, &a[2])?;
-    let path = fs_expand(&filename);
-    let res = if append {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(content.as_bytes()))
-    } else {
-        std::fs::write(&path, content.as_bytes())
-    };
-    res.map_err(|e| report_file_errno(h, "Opening output file", &[&filename], &e))?;
+    let append = !is_nil(&a[2]) && offset.is_none();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .append(append)
+        .create(true)
+        .create_new(!is_nil(&a[3]))
+        .truncate(is_nil(&a[2]))
+        .open(fs_expand(&name))
+        .map_err(|e| report_file_errno(h, "Opening output file", &[&name], &e))?;
+    if let Some(at) = offset {
+        file.seek(SeekFrom::Start(at))
+            .map_err(|e| report_file_errno(h, "Lseek error", &[&name], &e))?;
+    }
+    file.write_all(&chars::to_bytes(&text))
+        .map_err(|e| report_file_errno(h, "Write error", &[&name], &e))?;
     Ok(Value::Undef)
 }
 /// fileio.c `Fdelete_file_internal`: one `unlink`; a file that is already
@@ -11670,7 +11756,8 @@ fn create_output_file(
 /// redisplays). The checks run in Emacs's order: INFILE's type, PROGRAM and
 /// ARGS, DESTINATION, `default-directory`, INFILE opened (`/dev/null` when
 /// nil), PROGRAM on `exec-path`, then the output and error files. Output is
-/// decoded as UTF-8. Answers the exit status, `strsignal`'s description of
+/// decoded with `coding-system-for-read` or `default-process-coding-system`.
+/// Answers the exit status, `strsignal`'s description of
 /// the signal that killed the child, or nil for a numeric DESTINATION.
 pub(crate) fn run_process(
     h: &mut ElispHost,
@@ -11703,7 +11790,7 @@ pub(crate) fn run_process(
     };
     let path = find_program(h, &program)?;
     let mut cmd = std::process::Command::new(path);
-    cmd.args(&args)
+    cmd.args(args.iter().map(|arg| os_string(arg)))
         .current_dir(&cwd)
         .env_clear()
         .envs(child_environment(h, &cwd))
@@ -11768,11 +11855,12 @@ pub(crate) fn run_process(
             let saved = h.cur_buf_ref().self_obj.clone();
             h.set_buffer(buffer)?;
             let inserted = h.barf_if_read_only().map(|()| {
-                let chars: Vec<char> = String::from_utf8_lossy(&bytes).chars().collect();
-                h.cur_insert(chars, true);
+                let text = coding::decode_process_output(h, &bytes)?;
+                h.cur_insert(text.chars().collect(), true);
+                Ok::<(), String>(())
             });
             h.set_buffer(&saved)?;
-            inserted?;
+            inserted??;
         }
     }
     Ok(exit_value(h, status))
@@ -11815,7 +11903,7 @@ fn char_before(h: &mut ElispHost, a: &[Value]) -> R {
     let pos = arg.unwrap_or(buf.point as i64);
     // The char at pos-1, only when pos-1 is inside the accessible region.
     Ok(if pos > buf.begv as i64 && pos <= buf.zv as i64 {
-        Value::Int(buf.text[pos as usize - 2] as i64)
+        Value::Int(i64::from(chars::code(buf.text[pos as usize - 2])))
     } else {
         Value::Undef
     })
@@ -11849,7 +11937,7 @@ fn delete_char(h: &mut ElispHost, a: &[Value]) -> R {
     Ok(Value::Undef)
 }
 pub(crate) fn insert_char(h: &mut ElispHost, a: &[Value]) -> R {
-    let c = char::from_u32(as_int(h, &a[0])? as u32).unwrap_or('\u{fffd}');
+    let c = chars::from_code(as_int(h, &a[0])? as u32).unwrap_or('\u{fffd}');
     let count = match a.get(1) {
         Some(v) if !is_nil(v) => as_int(h, v)?.max(0) as usize,
         _ => 1,
@@ -11902,7 +11990,7 @@ fn advance_column(c: char, col: i64, tab_width: i64) -> i64 {
     if c == '\t' {
         (col / tab_width + 1) * tab_width
     } else {
-        col + char_display_width(c as u32) as i64
+        col + char_display_width(chars::code(c)) as i64
     }
 }
 /// Port of `scan_for_column` (indent.c) without display properties or
@@ -12801,7 +12889,58 @@ pub fn install(h: &mut ElispHost) {
         Some(1),
         insert_before_markers_fn,
     );
-    s("insert-file-contents", 1, None, insert_file_contents);
+    s("--file-bytes--", 3, Some(3), file_bytes);
+    s("--detect-coding--", 1, Some(1), coding::detect_coding);
+    s("--decode-file-text--", 2, Some(2), coding::decode_file_text);
+    s(
+        "encode-coding-string",
+        2,
+        Some(4),
+        coding::encode_coding_string,
+    );
+    s(
+        "decode-coding-string",
+        2,
+        Some(4),
+        coding::decode_coding_string,
+    );
+    s("multibyte-string-p", 1, Some(1), coding::multibyte_string_p);
+    s("string-bytes", 1, Some(1), coding::string_bytes);
+    s(
+        "string-to-multibyte",
+        1,
+        Some(1),
+        coding::string_to_multibyte,
+    );
+    s("string-to-unibyte", 1, Some(1), coding::string_to_unibyte);
+    s("string-as-unibyte", 1, Some(1), coding::string_as_unibyte);
+    s(
+        "string-as-multibyte",
+        1,
+        Some(1),
+        coding::string_as_multibyte,
+    );
+    s(
+        "string-make-multibyte",
+        1,
+        Some(1),
+        coding::string_to_multibyte,
+    );
+    s(
+        "string-make-unibyte",
+        1,
+        Some(1),
+        coding::string_make_unibyte,
+    );
+    s("unibyte-string", 0, None, coding::unibyte_string);
+    s("byte-to-string", 1, Some(1), coding::byte_to_string);
+    s("get-byte", 0, Some(2), coding::get_byte);
+    s(
+        "set-buffer-multibyte",
+        1,
+        Some(1),
+        coding::set_buffer_multibyte,
+    );
     s("forward-char", 0, Some(1), forward_char);
     s("backward-char", 0, Some(1), backward_char);
     s("beginning-of-line", 0, Some(1), beginning_of_line);
@@ -12832,7 +12971,7 @@ pub fn install(h: &mut ElispHost) {
     s("looking-at-p", 1, Some(1), looking_at_p);
     s("replace-match", 1, Some(5), replace_match);
     // filesystem writes / mutations
-    s("write-region", 3, Some(7), write_region);
+    s("--write-file-bytes--", 4, Some(4), write_file_bytes);
     s("delete-file-internal", 1, Some(1), delete_file_internal);
     s(
         "make-directory-internal",
@@ -13534,7 +13673,7 @@ pub(crate) fn subst_char_span(
     a: &[Value],
 ) -> Option<(usize, usize, usize, usize)> {
     let (lo, hi) = validate_region(h, &a[0], &a[1]).ok()?;
-    let from = char::from_u32(check_character(h, &a[2]).ok()? as u32)?;
+    let from = chars::from_code(check_character(h, &a[2]).ok()? as u32)?;
     check_character(h, &a[3]).ok()?;
     let text = &h.cur_buf_ref().text[lo - 1..hi - 1];
     let first = text.iter().position(|&c| c == from)?;
@@ -13554,8 +13693,8 @@ fn subst_char_in_region(h: &mut ElispHost, a: &[Value]) -> R {
     let to = check_character(h, &a[3])?;
     let noundo = a.get(4).is_some_and(|v| !is_nil(v));
     let (from, to) = (
-        char::from_u32(from as u32).unwrap_or('\u{fffd}'),
-        char::from_u32(to as u32).unwrap_or('\u{fffd}'),
+        chars::from_code(from as u32).unwrap_or('\u{fffd}'),
+        chars::from_code(to as u32).unwrap_or('\u{fffd}'),
     );
     let positions: Vec<usize> = (lo..hi)
         .filter(|&p| h.cur_buf_ref().text[p - 1] == from)

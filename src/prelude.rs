@@ -338,21 +338,6 @@ pub const PRELUDE: &str = r#"
   (if (memq elt list)
       (delq elt (copy-sequence list))
     list))
-;; `Fstring_to_multibyte': a unibyte string is converted into a fresh multibyte
-;; one without the original's properties; a multibyte one is returned as is.
-;; Strings carry no unibyte flag here, so an all-ASCII one stands for unibyte.
-(defun string-to-multibyte (s)
-  (if (and (stringp s) (string-match-p "\\`[[:ascii:]]*\\'" s))
-      (substring-no-properties s)
-    s))
-(defun string-as-multibyte (s) s)
-(defun string-to-unibyte (s &rest _) s)
-(defun string-as-unibyte (s) s)
-(defun multibyte-string-p (s)
-  ;; Approximate Emacs: a string is "multibyte" if it has any non-ASCII char.
-  (let ((l (and (stringp s) (string-to-list s))) (r nil))
-    (while (and l (not r)) (when (>= (car l) 128) (setq r t)) (setq l (cdr l)))
-    r))
 ;; delete/delq remove matching elements destructively (splicing cons cells) for
 ;; lists; delete filters vectors/strings into a fresh copy.
 (defun delete (elt seq)
@@ -518,7 +503,6 @@ pub const PRELUDE: &str = r#"
 (--set-subr-intspec 'search-backward "MSearch backward: ")
 (--set-subr-intspec 'search-forward "MSearch: ")
 (--set-subr-intspec 'widen "")
-(--set-subr-intspec 'write-region "r\nFWrite region to file: \ni\ni\ni\np")
 (defun plistp (l)
   (let ((n 0)) (while (consp l) (setq n (1+ n)) (setq l (cdr l))) (and (null l) (= 0 (% n 2)))))
 ;; Port of cl-some/cl-every from cl-extra.el: with extra SEQs (or a non-list
@@ -3314,14 +3298,6 @@ The datum names START and END as GIVEN, which is why the walk cannot just let
 (defun string-chop-newline (s) (if (string-suffix-p "\n" s) (substring s 0 (- (length s) 1)) s))
 (defun subst-char-in-string (from to string &optional _inplace)
   (concat (mapcar (lambda (c) (if (eq c from) to c)) string)))
-(defun string-bytes (s)
-  ;; Number of bytes in the UTF-8 encoding of S.
-  (let ((n 0) (l (string-to-list s)))
-    (while l
-      (let ((c (car l)))
-        (setq n (+ n (cond ((< c 128) 1) ((< c 2048) 2) ((< c 65536) 3) (t 4)))))
-      (setq l (cdr l)))
-    n))
 ;; `char-width' is a subr (`builtins::char_width_fn'), matching Emacs's
 ;; `Fchar_width' in indent.c. `format' measures its field width and `%.Ns'
 ;; precision in display columns and needs the same table from Rust, so keeping a
@@ -3379,15 +3355,6 @@ The datum names START and END as GIVEN, which is why the walk cannot just let
   ;; Split STRING into its glyphs.  Without composition tables this is a
   ;; per-character split, which matches Emacs for non-composed text.
   (mapcar #'char-to-string (string-to-list string)))
-(defun string-limit (string length &optional end _coding-system)
-  ;; First LENGTH chars of STRING (or last LENGTH when END is non-nil); the whole
-  ;; string if it is already short enough. (Byte-based CODING-SYSTEM unsupported.)
-  (let ((len (length string)))
-    (if (<= len length)
-        string
-      (if end
-          (substring string (- len length) len)
-        (substring string 0 length)))))
 (defun string-fill (s len)
   ;; Greedily wrap S so no line exceeds LEN columns, breaking only at spaces.
   (let ((words (split-string s)) (lines nil) (cur ""))
@@ -7918,17 +7885,9 @@ should be a keymap."
     (nreverse res)))
 
 ;; `Fdefine_key' / `Flookup_key' read a unibyte string key's characters 128-255
-;; as meta characters (`c ^= 0200 | meta_modifier').  Strings here carry no
-;; unibyte flag, so a string whose characters all fit in a byte and include one
-;; above 127 is read that way.
+;; as meta characters (`c ^= 0200 | meta_modifier').
 (defun keymap--key-events (key)
-  (if (and (stringp key)
-           (let ((hi nil) (ok t))
-             (mapc (lambda (c)
-                     (cond ((> c 255) (setq ok nil))
-                           ((> c 127) (setq hi t))))
-                   key)
-             (and ok hi)))
+  (if (and (stringp key) (not (multibyte-string-p key)))
       (mapcar (lambda (c)
                 (if (> c 127) (logxor c (logior #o200 #x8000000)) c))
               key)
@@ -13575,9 +13534,8 @@ regardless if `funcall' would accept to call them."
 
 ;;; ---- coding systems (predicate/registry subset) ----
 ;; Faithful to GNU Emacs 30.2's built-in coding-system registry. Only the
-;; registration/predicate surface is ported: `coding-system-p', `coding-system-base',
-;; `coding-system-list', `check-coding-system'.  The actual encode/decode machinery
-;; (define-coding-system-internal and the charset codecs) is not implemented here.
+;; registration/predicate surface is here: `coding-system-p', `coding-system-base',
+;; `coding-system-list', `check-coding-system'.  src/coding.rs converts.
 ;; Registry data captured value-for-value from `emacs -Q --batch' via
 ;; (coding-system-list) and (coding-system-list t).
 (define-error 'coding-system-error "Invalid coding system")
@@ -13664,7 +13622,9 @@ regardless if `funcall' would accept to call them."
 
 (defun coding-system--strip-eol (name)
   "Strip one trailing -unix/-dos/-mac EOL suffix from string NAME."
-  (cond ((string-suffix-p "-unix" name) (substring name 0 -5))
+  (cond ((member name '("unix" "dos" "mac")) "undecided")
+        ((string= name "emacs-internal") "utf-8-emacs")
+        ((string-suffix-p "-unix" name) (substring name 0 -5))
         ((string-suffix-p "-dos" name) (substring name 0 -4))
         ((string-suffix-p "-mac" name) (substring name 0 -4))
         (t name)))
@@ -13744,8 +13704,10 @@ Return nil if CODING-SYSTEM is not a valid coding system."
                   (let ((base (intern stem)))
                     (and (memq base coding-system--all)
                          (not (memq base coding-system--eol-fixed))
-                         (cond ((string-suffix-p "-unix" name) 0)
-                               ((string-suffix-p "-dos" name) 1)
+                         (cond ((or (string-suffix-p "unix" name)
+                                    (string= name "emacs-internal"))
+                                0)
+                               ((string-suffix-p "dos" name) 1)
                                (t 2)))))))))))
 
 (defun coding-system-change-eol-conversion (coding-system eol-type)

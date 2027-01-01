@@ -6,6 +6,7 @@
 //! (incl. `1+`, `<=`, `:keywords`), `'quote`, `#'function`, `?c` char literals,
 //! `;` comments, backquote/unquote (`` ` `` `,` `,@`), and dotted pairs (`a . b`).
 
+use crate::chars;
 use crate::host::{
     el_truthy, CharTable, CtAscii, CtSlot, ElHashTable, ElispHost, Obj, SubCharTable, CT_CHARS,
     CT_SIZE, MAX_CHAR,
@@ -484,35 +485,9 @@ impl Reader {
                 }
                 Some('\\') => {
                     self.pos += 1;
-                    let e = self.peek().ok_or("end-of-file")?;
-                    let dash = self.peek_at(1) == Some('-');
-                    let scalar = match e {
-                        // Control: `\^X` and `\C-X` fold like char literals. The
-                        // target is read as a plain char (or nested escape), not
-                        // re-interpreted as an escape letter (so `\^a` is C-a, not
-                        // control of the bell `\a`).
-                        '^' => {
-                            self.pos += 1;
-                            apply_control(self.read_control_target()?)
-                        }
-                        'C' if dash => {
-                            self.pos += 2;
-                            apply_control(self.read_control_target()?)
-                        }
-                        // `\M-X` sets bit 7 of the (unibyte) character, as
-                        // lread.c does for a meta-modified escape in a string.
-                        'M' if dash => {
-                            self.pos += 2;
-                            let target = self.read_control_target()?;
-                            if !(0..128).contains(&target) {
-                                return Err(
-                                    "invalid-read-syntax: Invalid modifier in string".to_string()
-                                );
-                            }
-                            target | 0x80
-                        }
-                        // `\s` (not `\s-`) is the space character.
-                        's' if !dash => {
+                    let scalar = match self.peek().ok_or("end-of-file")? {
+                        // `\s` is always a space in a string.
+                        's' => {
                             self.pos += 1;
                             32
                         }
@@ -522,16 +497,15 @@ impl Reader {
                             self.pos += 1;
                             continue;
                         }
-                        // elisprs strings hold no raw bytes: a raw-byte escape
-                        // keeps the character of the same code, as before.
-                        _ => match self.read_escape_scalar()? {
-                            r if (BYTE8_OFFSET + 0x80..=BYTE8_OFFSET + 0xff).contains(&r) => {
-                                r - BYTE8_OFFSET
-                            }
-                            r => r,
-                        },
+                        _ => string_escape_char(self.read_char_escape()?)?,
                     };
-                    match char::from_u32(scalar as u32) {
+                    // A raw-byte escape leaves the string unibyte, unless it has
+                    // another non-ASCII character (`read_string_literal`).
+                    match u32::try_from(scalar)
+                        .ok()
+                        .and_then(chars::from_code)
+                        .map(|c| chars::raw_byte(c).map_or(c, chars::unibyte_char))
+                    {
                         Some(c) => s.push(c),
                         None => return Err(format!("invalid character code {scalar} in string")),
                     }
@@ -542,7 +516,7 @@ impl Reader {
                 }
             }
         }
-        Ok(Value::str(s))
+        Ok(Value::str(chars::normalize(&s).unwrap_or(s)))
     }
 
     fn read_char_literal(&mut self) -> Result<Value, String> {
@@ -579,6 +553,11 @@ impl Reader {
         if c != '\\' {
             return Ok(c as i64);
         }
+        self.read_char_escape()
+    }
+
+    /// What follows a backslash in a character or string (`read_char_escape`).
+    fn read_char_escape(&mut self) -> Result<i64, String> {
         let e = self.peek().ok_or("end-of-file")?;
         let dash = self.peek_at(1) == Some('-');
         match e {
@@ -730,25 +709,16 @@ impl Reader {
                         None => break,
                     }
                 }
-                Ok(n)
+                Ok(if (0x80..=0xff).contains(&n) {
+                    n + BYTE8_OFFSET
+                } else {
+                    n
+                })
             }
             other => {
                 self.pos += 1;
                 Ok(unescape(other) as i64)
             }
-        }
-    }
-
-    /// Read the target of a control prefix (`\^`/`\C-`): a plain character, or a
-    /// nested `\…` escape if the next char is a backslash.
-    fn read_control_target(&mut self) -> Result<i64, String> {
-        let nc = self.peek().ok_or("unterminated escape")?;
-        if nc == '\\' {
-            self.pos += 1;
-            self.read_escape_scalar()
-        } else {
-            self.pos += 1;
-            Ok(nc as i64)
         }
     }
 
@@ -1228,7 +1198,7 @@ impl Reader {
         // The packed byte string reads with normal string-escape rules (`\OOO`
         // octal for bytes >= 128); each resulting code point is one packed byte.
         let packed: Vec<u32> = match self.read_string()? {
-            Value::Str(s) => s.chars().map(|c| c as u32).collect(),
+            Value::Str(s) => s.chars().map(chars::code).collect(),
             _ => unreachable!("read_string returns a transient string"),
         };
         let mut bits = Vec::with_capacity(len);
@@ -1331,6 +1301,32 @@ const C_ALT: i64 = 1 << 22;
 const C_MODMASK: i64 = C_META | C_CTL | C_SHIFT | C_HYPER | C_SUPER | C_ALT;
 /// `BYTE8_TO_CHAR`: raw byte B (0x80..0xff) is character B + 0x3FFF00.
 const BYTE8_OFFSET: i64 = 0x3F_FF00;
+
+/// The character an escape puts in a string (`read_string_literal`): the
+/// control and shift modifiers that are characters are folded in, meta makes an
+/// ASCII character a raw byte, and no other modifier is allowed.
+fn string_escape_char(c: i64) -> Result<i64, String> {
+    let (mut mods, mut ch) = (c & C_MODMASK, c & !C_MODMASK);
+    if let Some(ascii) = u8::try_from(ch).ok().filter(u8::is_ascii) {
+        if mods == C_CTL && ascii == b' ' {
+            return Ok(0);
+        }
+        if ascii.is_ascii_alphabetic() {
+            if mods & C_SHIFT != 0 {
+                ch = i64::from(ascii.to_ascii_uppercase());
+            }
+            mods &= !C_SHIFT;
+        }
+        if mods & C_META != 0 {
+            ch = BYTE8_OFFSET + (ch | 0x80);
+            mods &= !C_META;
+        }
+    }
+    if mods != 0 {
+        return Err("invalid-read-syntax: Invalid modifier in string".to_string());
+    }
+    Ok(ch)
+}
 
 /// Apply the control modifier to a (possibly already modified) character: fold
 /// ASCII letters / `@A-Z[\]^_` into 0–31, `?` into 127, and otherwise set the

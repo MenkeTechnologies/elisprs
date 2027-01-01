@@ -23,6 +23,8 @@
 //! reading the pattern, so an out-of-range or self-referential one has to be
 //! diagnosed here and not left to the engine.
 
+use crate::chars;
+
 /// Translate an Emacs regexp string into the `regex` crate's syntax.
 ///
 /// The translator also *diagnoses* — with Emacs's own wording (`regex-emacs.c`),
@@ -276,7 +278,10 @@ pub fn translate_groups(pat: &str, syn: &dyn SyntaxLookup) -> Result<(String, Ve
             }
             // Ordinary chars share meaning across dialects.
             _ => {
-                out.push(c);
+                match chars::raw_byte(c) {
+                    Some(b) => out.push_str(&format!("[{}]", raw_range(b, b))),
+                    None => out.push(c),
+                }
                 can_repeat = true;
                 laststart = tok_start;
                 repeated = false;
@@ -346,24 +351,50 @@ fn char_class(ranges: &[(u32, u32)], neg: bool) -> String {
 fn ranges_body(ranges: &[(u32, u32)]) -> String {
     let mut body = String::new();
     for &(lo, hi) in ranges {
-        if lo > MAX_SCALAR {
-            continue;
-        }
-        let hi = hi.min(MAX_SCALAR);
-        // Split around the surrogate block: D800–DFFF are not scalar values and
-        // the regex parser rejects them inside a class.
-        for (a, b) in [(lo, hi.min(0xD7FF)), (lo.max(0xE000), hi)] {
-            if a > b || a > MAX_SCALAR {
+        for (first, last, raw) in code_spans() {
+            let (a, b) = (lo.max(first), hi.min(last));
+            if a > b {
                 continue;
             }
-            if a == b {
-                body.push_str(&format!("\\x{{{a:X}}}"));
-            } else {
-                body.push_str(&format!("\\x{{{a:X}}}-\\x{{{b:X}}}"));
-            }
+            body.push_str(&match raw {
+                Some(to_char) => span_codes(to_char(a as u8) as u32, to_char(b as u8) as u32),
+                None => span_codes(a, b),
+            });
         }
     }
     body
+}
+
+/// The character codes a syntax or category range can cover, split where the
+/// Rust character standing for a code is not the code itself (see [`chars`]):
+/// `(FIRST, LAST, how a raw byte is written)`. Surrogates, which a pattern
+/// cannot hold, and the private use blocks that stand for raw bytes are left out.
+type CodeSpan = (u32, u32, Option<fn(u8) -> char>);
+fn code_spans() -> [CodeSpan; 5] {
+    [
+        (0, 0xD7FF, None),
+        (0x80, 0xFF, Some(chars::unibyte_char)),
+        (0xE000, 0x10_F87F, None),
+        (0x10_FA00, MAX_SCALAR, None),
+        (0x3F_FF80, 0x3F_FFFF, Some(chars::eight_bit_char)),
+    ]
+}
+
+fn span_codes(lo: u32, hi: u32) -> String {
+    if lo == hi {
+        format!("\\x{{{lo:X}}}")
+    } else {
+        format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}")
+    }
+}
+
+/// The raw bytes LO-HI as members of a character alternative, in both forms a
+/// string can hold them: a byte in the pattern matches that byte in the text
+/// whether either is unibyte.
+fn raw_range(lo: u8, hi: u8) -> String {
+    [chars::unibyte_char, chars::eight_bit_char]
+        .map(|f| span_codes(f(lo) as u32, f(hi) as u32))
+        .concat()
 }
 
 /// Emacs's own `invalid-regexp` messages (`regex-emacs.c`), reproduced verbatim:
@@ -771,7 +802,7 @@ fn posix_class(name: &str, syn: &dyn SyntaxLookup) -> Option<std::borrow::Cow<'s
         // and the byte-width pair below were not classes the `regex` crate knows
         // at all.
         "ascii" | "unibyte" => "[:ascii:]",
-        "nonascii" | "multibyte" => "[:^ascii:]",
+        "nonascii" | "multibyte" => r"\x{80}-\x{D7FF}\x{E000}-\x{10F87F}\x{10FA00}-\x{10FFFF}",
         // `graphicp` (`regex-emacs.c`): every assigned character that is not a
         // separator or a control.  `print` adds the separators back.  Neither is
         // expressible as a complement inside a class body, so both are the union
@@ -937,13 +968,32 @@ fn copy_class(
 /// the `regex` crate reads all three, so they are escaped on the way out and
 /// recorded unescaped in `buf`, which [`has_reversed_range`] reads.
 fn push_member(c: char, out: &mut String, buf: &mut String) {
+    buf.push(c);
+    if let Some(b) = chars::raw_byte(c) {
+        out.push_str(&raw_range(b, b));
+        return;
+    }
     match c {
         '\\' => out.push_str("\\\\"),
         '[' => out.push_str("\\["),
         ']' => out.push_str("\\]"),
         _ => out.push(c),
     }
-    buf.push(c);
+}
+
+/// Finish a range that ends at the raw byte HI, its START already a member of
+/// OUT. `regex_compile` reads one from an ASCII character as the ASCII
+/// characters up to 127 and the raw bytes up to HI, and one from any other
+/// character as empty.
+fn push_raw_range_end(start: char, hi: u8, out: &mut String) {
+    match chars::raw_byte(start) {
+        Some(lo) if lo <= hi => out.push_str(&raw_range(lo, hi)),
+        None if start.is_ascii() => {
+            out.push_str(&span_codes(start as u32, 0x7F));
+            out.push_str(&raw_range(0x80, hi));
+        }
+        _ => {}
+    }
 }
 
 /// Consume the `-END` of a range, `it` sitting just past the member that opens
@@ -974,6 +1024,12 @@ fn copy_range(
         Some(end) => {
             it.next();
             it.next();
+            if let Some(hi) = chars::raw_byte(end) {
+                let start = buf.chars().last().expect("a range has a start");
+                push_raw_range_end(start, hi, out);
+                buf.extend(['-', end]);
+                return Ok(());
+            }
             out.push('-');
             buf.push('-');
             push_member(end, out, buf);

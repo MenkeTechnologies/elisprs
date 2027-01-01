@@ -17,6 +17,7 @@
 //! call runs the body alone, which signals as before and runs no hook.
 
 use crate::builtins;
+use crate::chars;
 use crate::host::{call_function, el_nil, el_truthy, with_host, ElispHost, SubrFn};
 use fusevm::Value;
 
@@ -35,10 +36,6 @@ pub fn around(name: &str, f: SubrFn, args: &[Value]) -> Option<R> {
         "elisprs--replace-chars-in-place" => replace_chars(f, args),
         "transpose-regions" => transpose_regions(f, args),
         "replace-match" => replace_match(f, args),
-        "insert-file-contents" => {
-            let pt = point();
-            modify(pt, pt, None, || run(f, args))
-        }
         "put-text-property"
         | "add-text-properties"
         | "remove-text-properties"
@@ -261,12 +258,12 @@ fn insert_char(f: SubrFn, args: &[Value]) -> R {
         Some(Value::Int(n)) => *n,
         Some(_) => return run(f, args),
     };
-    if count <= 0 || char::from_u32(*c as u32).is_none() {
+    if count <= 0 || chars::from_code(*c as u32).is_none() {
         return run(f, args);
     }
     let inherit = args.get(2).is_some_and(el_truthy);
     if inherit && with_host(|h| h.cur_buf_ref().has_intervals) {
-        let ch = char::from_u32(*c as u32).unwrap_or('\u{fffd}');
+        let ch = chars::from_code(*c as u32).unwrap_or('\u{fffd}');
         let (fname, text) = with_host(|h| {
             let text: String = std::iter::repeat_n(ch, count as usize).collect();
             (h.intern("insert-and-inherit"), h.new_string(text))
@@ -285,7 +282,7 @@ fn indent_to(args: &[Value]) -> R {
     for (c, n) in [('\t', tabs), (' ', spaces)] {
         if n > 0 {
             let ins = [
-                Value::Int(c as i64),
+                Value::Int(i64::from(chars::code(c))),
                 Value::Int(n as i64),
                 Value::Bool(true),
             ];

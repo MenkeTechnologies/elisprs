@@ -14,6 +14,7 @@
 //! re-entrant entry point and only ever borrows the host for short, nested-free
 //! operations.
 
+use crate::chars;
 use crate::effects::{same_cell, Arena, Expansion};
 use fusevm::{Chunk, NumOp, VMResult, Value, VM};
 use indexmap::IndexMap;
@@ -1177,6 +1178,9 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "backward-prefix-chars",
     "bare-symbol",
     "barf-if-buffer-read-only",
+    "base64-decode-region",
+    "base64-encode-region",
+    "base64url-encode-region",
     "bindings--define-key",
     "buffer-enable-undo",
     "buffer-file-name",
@@ -1194,9 +1198,11 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "cl-rest",
     "cl-type-of",
     "cl-values",
+    "coding-system-aliases",
     "coding-system-base",
     "coding-system-eol-type",
     "coding-system-p",
+    "coding-system-plist",
     "command-remapping",
     "commandp",
     "compare-buffer-substrings",
@@ -1205,20 +1211,25 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "copy-syntax-table",
     "current-message",
     "current-time-zone",
+    "decode-coding-region",
     "defalias",
     "define-hash-table-test",
     "define-key",
     "delete",
     "delq",
+    "detect-coding-region",
+    "detect-coding-string",
     "directory-files",
     "documentation",
     "documentation-property",
     "documentation-stringp",
     "downcase-region",
     "downcase-word",
+    "encode-coding-region",
     "equal-including-properties",
     "error-message-string",
     "featurep",
+    "find-operation-coding-system",
     "following-char",
     "force-mode-line-update",
     "format-message",
@@ -1230,6 +1241,8 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "hash-table-rehash-threshold",
     "insert-and-inherit",
     "insert-before-markers",
+    "insert-byte",
+    "insert-file-contents",
     "integer-or-marker-p",
     "interactive-form",
     "internal--define-uninitialized-variable",
@@ -1240,6 +1253,7 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "length<",
     "length=",
     "length>",
+    "locale-info",
     "locate-file-internal",
     "lookup-key",
     "make-char-table",
@@ -1248,7 +1262,6 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "mapcan",
     "matching-paren",
     "modify-syntax-entry",
-    "multibyte-string-p",
     "nconc",
     "next-property-change",
     "next-single-property-change",
@@ -1282,22 +1295,18 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "set-default-toplevel-value",
     "set-keymap-parent",
     "set-syntax-table",
+    "set-visited-file-modtime",
     "setplist",
     "single-key-description",
     "skip-syntax-backward",
     "skip-syntax-forward",
     "standard-syntax-table",
-    "string-as-multibyte",
-    "string-as-unibyte",
-    "string-bytes",
     "string-collate-equalp",
     "string-collate-lessp",
     "string-equal",
     "string-lessp",
     "string-reverse",
-    "string-to-multibyte",
     "string-to-syntax",
-    "string-to-unibyte",
     "string-version-lessp",
     "string-width",
     "string<",
@@ -1319,12 +1328,16 @@ const PRELUDE_C_SUBR_NAMES: &[&str] = &[
     "time-less-p",
     "time-subtract",
     "try-completion",
+    "unencodable-char-position",
     "upcase-initials",
     "upcase-initials-region",
     "upcase-region",
     "upcase-word",
     "value<",
+    "verify-visited-file-modtime",
+    "visited-file-modtime",
     "wholenump",
+    "write-region",
 ];
 
 /// Emacs's `exec_byte_code` arity template — `(MANDATORY, NONREST)` — for every
@@ -1869,6 +1882,8 @@ pub struct EditBuffer {
     /// This buffer's own `Obj::Buffer` handle, allocated once so buffer objects
     /// are `eq`-stable. `Value::Undef` only during initial construction.
     pub self_obj: Value,
+    /// `enable-multibyte-characters`. The text of a unibyte buffer is bytes.
+    pub multibyte: bool,
     pub text: Vec<char>,
     /// Text-property plists, one per character (parallel to `text`, same length).
     /// Each entry is a plist `Value` (`Value::Undef` = no properties). Kept in sync
@@ -1922,6 +1937,22 @@ pub struct EditBuffer {
     /// ascending key; a new buffer takes the next key (the end), `record_buffer`
     /// a key before every other (the front), `bury-buffer` one after.
     pub list_order: i64,
+}
+
+impl EditBuffer {
+    /// Make TEXT what this buffer holds: bytes as eight-bit characters in a
+    /// multibyte buffer, and in a unibyte one each character as the byte
+    /// `CHAR_TO_BYTE8` gives (`copy_text`).
+    fn fit(&self, text: &mut [char]) {
+        for c in text.iter_mut().filter(|c| !c.is_ascii()) {
+            *c = match (chars::raw_byte(*c), self.multibyte) {
+                (Some(b), true) => chars::eight_bit_char(b),
+                (Some(b), false) => chars::unibyte_char(b),
+                (None, true) => *c,
+                (None, false) => chars::unibyte_char(*c as u32 as u8),
+            };
+        }
+    }
 }
 
 /// What a new buffer's always-local slot starts as (buffer.c `reset_buffer`,
@@ -2059,6 +2090,7 @@ impl ElispHost {
                 overlays: Vec::new(),
                 name: Some("*scratch*".to_string()),
                 self_obj: Value::Undef,
+                multibyte: true,
                 text: Vec::new(),
                 props: Vec::new(),
                 prop_bounds: Vec::new(),
@@ -2246,6 +2278,14 @@ impl ElispHost {
         if s.is_empty() {
             return self.empty_string.clone();
         }
+        let s = match chars::normalize(&s) {
+            Some(text) => {
+                let multibyte = Arc::new(text);
+                self.string_carry_all(&multibyte, &s);
+                multibyte
+            }
+            None => s,
+        };
         self.alloc(Obj::Str(s))
     }
 
@@ -2291,7 +2331,7 @@ impl ElispHost {
             return false;
         };
         let old_key = Arc::as_ptr(old) as usize;
-        let fresh = Arc::new(text);
+        let fresh = Arc::new(chars::normalize(&text).unwrap_or(text));
         let new_key = Arc::as_ptr(&fresh) as usize;
         if let Some((_, props, bounds)) = self.string_props.remove(&old_key) {
             self.string_props
@@ -2650,9 +2690,17 @@ impl ElispHost {
     /// chars become integer char codes). `mapcar`/`seq-*` accept all of these.
     pub fn seq_vec(&self, v: &Value) -> Option<Vec<Value>> {
         match v {
-            Value::Str(s) => Some(s.chars().map(|c| Value::Int(c as i64)).collect()),
+            Value::Str(s) => Some(
+                s.chars()
+                    .map(|c| Value::Int(i64::from(chars::code(c))))
+                    .collect(),
+            ),
             Value::Obj(id) => match self.arena.get(*id as usize) {
-                Some(Obj::Str(s)) => Some(s.chars().map(|c| Value::Int(c as i64)).collect()),
+                Some(Obj::Str(s)) => Some(
+                    s.chars()
+                        .map(|c| Value::Int(i64::from(chars::code(c))))
+                        .collect(),
+                ),
                 Some(Obj::Vector(items)) => Some(items.clone()),
                 // A bool-vector's elements are `t`/`nil`.
                 Some(Obj::BoolVector(bits)) => Some(
@@ -4901,6 +4949,11 @@ impl ElispHost {
         let mut out = String::with_capacity(s.len() + 2);
         let mut need_nonhex = false;
         for (i, &c) in chars.iter().enumerate() {
+            if let Some(b) = crate::chars::raw_byte(c) {
+                out.push_str(&format!("\\{b:o}"));
+                need_nonhex = false;
+                continue;
+            }
             if esc_multibyte && !c.is_ascii() {
                 out.push_str(&format!("\\x{:04x}", c as u32));
                 need_nonhex = true;
@@ -5258,6 +5311,9 @@ impl ElispHost {
                 Some(Obj::Bignum(b)) => b.to_string(),
                 Some(Obj::Buffer(idx)) => {
                     match self.buffers.get(*idx).and_then(|b| b.name.as_ref()) {
+                        // print.c `print_vectorlike`: `princ` and `%s` give a
+                        // live buffer as its name alone.
+                        Some(name) if !readable => name.clone(),
                         Some(name) => format!("#<buffer {name}>"),
                         None => "#<killed buffer>".to_string(),
                     }
@@ -5551,8 +5607,9 @@ impl ElispHost {
         match &mut self.capture {
             Some(buf) => buf.push_str(s),
             None => {
-                print!("{s}");
-                let _ = std::io::stdout().flush();
+                let mut out = std::io::stdout();
+                let _ = out.write_all(&chars::to_internal(s));
+                let _ = out.flush();
             }
         }
     }
@@ -5568,6 +5625,15 @@ impl ElispHost {
         // it as a newline on *stderr* so the two streams do not collide on
         // one line.
         self.need_newline = true;
+    }
+
+    /// Give the current buffer's own binding of an always-local variable a new
+    /// value, as C sets a buffer slot: also when Lisp may not set it.
+    pub fn set_slot(&mut self, var: &Value, val: Value) {
+        if let Some(id) = self.sym_handle(var) {
+            let bi = self.current;
+            self.buffers[bi].locals.insert(id, Some(val));
+        }
     }
 
     /// The current editing buffer.
@@ -5663,6 +5729,7 @@ impl ElispHost {
             overlays: Vec::new(),
             name: Some(name),
             self_obj: Value::Undef,
+            multibyte: true,
             text: Vec::new(),
             props: Vec::new(),
             prop_bounds: Vec::new(),
@@ -6242,7 +6309,8 @@ impl ElispHost {
     /// Insert `chars` at point in the current buffer. `leave_after` puts point
     /// after the inserted text (the `insert` default); otherwise point is left at
     /// the start (`insert-file-contents`). Markers are adjusted per Emacs rules.
-    pub fn cur_insert(&mut self, chars: Vec<char>, leave_after: bool) {
+    pub fn cur_insert(&mut self, mut chars: Vec<char>, leave_after: bool) {
+        self.cur_buf_ref().fit(&mut chars);
         let pos = self.buffers[self.current].point;
         let len = chars.len();
         if len == 0 {
@@ -6262,7 +6330,8 @@ impl ElispHost {
     /// `insert-before-markers`: like `cur_insert` (leaving point after), but every
     /// marker sitting exactly at the insertion point is relocated *after* the new
     /// text regardless of its insertion type (Emacs `insert_before_markers`).
-    pub fn cur_insert_before_markers(&mut self, chars: Vec<char>) {
+    pub fn cur_insert_before_markers(&mut self, mut chars: Vec<char>) {
+        self.cur_buf_ref().fit(&mut chars);
         let pos = self.buffers[self.current].point;
         let len = chars.len();
         if len == 0 {
@@ -7923,14 +7992,12 @@ fn intrinsic_wrong_nargs(f: &Value, argc: usize) -> String {
 /// Each of these C functions (fileio.c, dired.c) starts with
 /// `Fexpand_file_name (FILENAME, Qnil)`, so a relative name resolves against
 /// `default-directory` and every error reports the absolute name:
-/// `(insert-file-contents "x")` signals `(file-missing "Opening input file"
+/// `(copy-file "x" "y")` signals `(file-missing "Opening input file"
 /// "No such file or directory" "<default-directory>x")`. `expand-file-name` is
 /// prelude Lisp, which a subr cannot call from inside the host borrow, so the
 /// expansion happens here, on the way in. `file-attributes` answers nil for a
 /// name that cannot be expanded, so a non-string reaches it unexpanded.
 const FILE_NAME_ARGS: &[(&str, &[usize])] = &[
-    ("insert-file-contents", &[0]),
-    ("write-region", &[2]),
     ("delete-file-internal", &[0]),
     ("delete-directory-internal", &[0]),
     ("make-directory-internal", &[0]),
@@ -8370,7 +8437,7 @@ pub fn call_function(f: &Value, args: &[Value]) -> Result<Value, String> {
                         {
                             let pf = with_host(|h| h.function_designator(&pf));
                             for c in text.chars() {
-                                call_function(&pf, &[Value::Int(c as i64)])?;
+                                call_function(&pf, &[Value::Int(i64::from(chars::code(c)))])?;
                             }
                             return Ok(if name == "terpri" {
                                 Value::Bool(true)

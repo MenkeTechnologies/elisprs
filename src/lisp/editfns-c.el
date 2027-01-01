@@ -303,14 +303,6 @@ If POS is out of range, the value is nil."
 (defvar undo-inhibit-record-point nil
   "Non-nil means do not record `point' in `buffer-undo-list'.")
 
-;;;; fileio.c
-
-(defun visited-file-modtime ()
-  "Return the current buffer's recorded visited file modification time.
-Return 0 if the buffer does not visit a file, which is every buffer here:
-nothing records a visited file's modification time."
-  0)
-
 ;;;; buffer.c
 
 (defun buffer-base-buffer (&optional buffer)

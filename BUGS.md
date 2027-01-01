@@ -6184,6 +6184,7 @@ destructures them.
   both, but FN prints as an interpreted closure here and as byte code in Emacs.
 - No unibyte strings: `string-limit` with a CODING-SYSTEM, `"\M-a"` in a string
   literal (Emacs: unibyte `"\341"`) and `encode-coding-string` need them.
+  ✅ FIXED in round 57.
 - `?\N{NAME}` needs the Unicode name table; only `U+XXXX` names read.
 - `(defvar X)` without a value marks X special globally; Emacs makes it special
   only for the enclosing scope, so `special-variable-p` answers nil there.
@@ -6368,7 +6369,7 @@ delimiter: `?ab` is `(invalid-read-syntax "?")`.
   `etc/DOC`, which elisprs neither ships nor reads. Embedding Emacs's
   docstrings, or reading an installed Emacs's DOC file, is a decision.
 - Unibyte strings (`unibyte-string`, `"\x80"`, `string-as-unibyte`,
-  `encode-coding-string`, `byte-to-string`) — design decision, not attempted.
+  `encode-coding-string`, `byte-to-string`). ✅ FIXED in round 57.
 - Void: `transpose-regions`, `indent-rigidly`, `substitute-in-file-name`,
   `text-mode`, `emacs-lisp-mode`, `get-char-code-property`, `?\N{NAME}`.
 - Reader: `#[...]` as an interpreted-function literal (`#_SYMBOL` is read now).
@@ -6617,7 +6618,7 @@ textprop.c's (overlays included for the latter), and `insert-and-inherit` is
   `string-fill` over properties (it runs `fill-region` in a buffer) and
   `intern` keeping a name's properties are not modelled.
 - **Unibyte strings.** A string is a Rust `String`, so `"\M-a"` is one character
-  with code 225 and `(multibyte-string-p "\M-a")` is `t`.
+  with code 225 and `(multibyte-string-p "\M-a")` is `t`. ✅ FIXED in round 57.
 
 ## Round 40 — compile-time evaluation, compiler macros, `cl-block` scope and cl lambda lists
 
@@ -6990,8 +6991,8 @@ misc.el's `zap-up-to-char`, lisp.el's `mark-sexp`, `kill-sexp`,
 - `\N{NAME}` for a Unicode character name (no name table); only `\N{U+X}`.
 - Raw bytes and unibyte strings: `(string 4194303)` drops the character,
   `"\200"` reads as U+0080, `(string-limit "héllo" 3 nil 'utf-8)` is not
-  encoded; `encode-coding-string`, `decode-coding-string`, `split-char`,
-  `char-charset`, `get-char-code-property` void.
+  encoded; `encode-coding-string`, `decode-coding-string`. ✅ FIXED in
+  round 57. `split-char` and `get-char-code-property` are still void.
 - `process-environment` is void (`getenv`/`setenv` use the process
   environment directly).
 - `#@NNN` lazy-string skipping in a string source.
@@ -7147,7 +7148,7 @@ Expectations: `tests/parity_fields_and_editfns_primitives.rs`.
   `(category-set-mnemonics (char-category-set ?a))` is `"al"` (Emacs:
   `".Lalr"`). There are no charset tables to drive them.
 - env.el's coding steps (`encode-coding-string` with
-  `locale-coding-system`) are the identity: strings are UTF-8 throughout.
+  `locale-coding-system`) are the identity.
 
 ### Still open after round 43
 
@@ -7700,8 +7701,8 @@ Expectations: `tests/parity_bidi_paragraph_direction.rs`.
 
 - Display properties and overlays are not consulted (`bidi_fetch_char`
   reads them while displaying).
-- `set-buffer-multibyte` is void, so a unibyte buffer cannot be made to
-  check the `enable-multibyte-characters` branch.
+- The `enable-multibyte-characters` branch is not checked in a unibyte buffer,
+  which `set-buffer-multibyte` can make since round 57.
 - `get-char-code-property` is void; the `bidi-class` table is not exposed
   through it.
 
@@ -7813,7 +7814,7 @@ Expectations: `tests/parity_lisp_modes_and_features.rs`.
 - `macroexpand` of `defun`, `defmacro`, `save-current-buffer`, `pcase`,
   `if-let`, `setf` shows elisprs's own lowering, not subr.el's / gv.el's.
 - Unibyte strings and raw bytes (`"\200"`, `"\M-a"`, `string-to-multibyte`,
-  `encode-coding-string`): strings are UTF-8 Rust strings with no unibyte flag.
+  `encode-coding-string`). ✅ FIXED in round 57.
 - `print-unreadable-function` is not consulted; variable watchers
   (`add-variable-watcher`) are void.
 - ERT is elisprs's own runner, not ert.el: `ert-run-tests-batch` takes no
@@ -7924,7 +7925,7 @@ verbatim in `src/lisp/files-31.el`.
   it when reached. A top-level `progn` is spliced and works.
 - Raw-byte characters (`(string #x3fffff)`), `json-serialize`'s unibyte result,
   `encode-coding-string` and `string-limit` with a coding system all need
-  unibyte strings (see above).
+  unibyte strings. ✅ FIXED in round 57.
 
 ## Round 54 — cl-generic.el, EIEIO and gv.el from upstream, `handler-bind`, batch helpers
 
@@ -7992,7 +7993,7 @@ Expectations: `tests/parity_batch_helpers.rs`.
 
 - `make-process`, `start-process` and `accept-process-output` need asynchronous
   processes; `make-thread` and `make-mutex` need coroutines.
-- `encode-coding-string` and `decode-coding-string` need unibyte strings.
+- `encode-coding-string` and `decode-coding-string`. ✅ FIXED in round 57.
 - `byte-compile` is void: elisprs has no byte-code object to answer.
 - `(documentation 'car)` is nil: the C primitives' docstrings are not included.
 - `called-interactively-p` inside a `condition-case` or `unwind-protect` body is
@@ -8025,8 +8026,8 @@ it. Expectations: `tests/parity_required_libraries.rs`.
 
 ### Not followed, and why
 
-- url.el, bindat.el, puny.el's encoder and the mail parsers need unibyte
-  strings and coding systems.
+- url.el, bindat.el, puny.el's encoder and the mail parsers needed unibyte
+  strings and coding systems, which round 57 added; they are not bundled.
 - comint.el, shell.el and pcomplete.el need buffer-local advice places
   (`(add-function :around (local 'VAR) ...)`).
 - `ansi-color-apply` needs `face-foreground`: faces have no attributes here.
@@ -8067,3 +8068,74 @@ kept the seeds out.
   process an expander creates, are not journalled: a hit does not repeat them.
 - `(let ((n 0)) (defmacro m () n))`: the macro does not capture `n`, cold or
   warm.
+
+## Round 57 — unibyte strings, coding systems, file text
+
+**Oracle: GNU Emacs 31.1.**
+
+### R57-A. ✅ FIXED — a byte was the Latin-1 character of its code
+
+A string is a Rust `String` and had no way to hold a raw byte, so `"\377"` was
+`"ÿ"`: `(string-bytes "\377")` answered 2, `(multibyte-string-p "\377")` t,
+`(equal "\351" "é")` t, and `base64-decode-string`, `json-serialize` and
+`url-unhex-string` returned Latin-1 text instead of bytes.
+
+`src/chars.rs` gives the bytes two blocks of private-use code points: one for a
+byte of a unibyte string, one for an eight-bit character (`#x3FFF80`-`#x3FFFFF`)
+of a multibyte string. `new_string` turns the first into the second when a string
+also has a multibyte character. The reader, the printer, regexps, `aset`,
+`concat`, string comparison, buffers (`set-buffer-multibyte`), digests, base64,
+URL and JSON functions, and process output follow that.
+Tests: `tests/parity_unibyte_strings.rs`.
+
+### R57-B. ✅ FIXED — coding systems converted nothing
+
+`encode-coding-string`, `decode-coding-string`, their region forms,
+`detect-coding-string`, `coding-system-get` and the rest of that family were
+void. `src/coding.rs` ports coding.c for the UTF-8 and UTF-16 families, raw text,
+and the one-byte charsets, with end-of-line conversion and detection.
+`src/charset_data.rs` and `src/lisp/coding-data.el` are generated from Emacs
+(`scripts/gen/charset-data.el`, `scripts/gen/coding-data.el`).
+Tests: `tests/parity_coding_systems.rs`.
+
+### R57-C. ✅ FIXED — arguments of `insert-file-contents` and `write-region`
+
+`insert-file-contents` ignored VISIT, BEG, END and REPLACE, always answered the
+whole file, and signalled an error for a file that is not UTF-8. `write-region`
+ignored VISIT and MUSTBENEW, and appended when APPEND was an offset. Both now
+take them, run their hooks, and choose the coding system as Emacs does (`coding:`
+tags, `auto-coding-alist`, `file-coding-system-alist`). `visited-file-modtime`
+and `verify-visited-file-modtime` follow the file.
+
+### R57-D. ✅ FIXED — the end of a batch run
+
+- An uncaught error exited 1. Emacs exits 255.
+- `kill-emacs-hook` ran only for an explicit `kill-emacs`, not at the end of the
+  script or after an error.
+- An error defined with `define-error` showed its data as one string:
+  `My error: "(\"a\" 2)"` for `My error: "a", 2`; `No catch for tag` likewise.
+
+Tests: `tests/parity_batch_exit.rs`.
+
+### R57-E. ✅ FIXED — abbrev tables were lost on a warm run
+
+An abbrev table is an obarray, which the heap image of the script cache replaced
+by a placeholder symbol, so from the second run on `(emacs-lisp-mode)` signalled
+`(wrong-type-argument obarrayp --unexpected-runtime-obj--)`. The image carries
+obarrays now. Test: `tests/cache_heap_image.rs`.
+
+### R57-F. ✅ FIXED — `(format "%s" BUFFER)`
+
+`%s` and `princ` of a live buffer printed `#<buffer NAME>`; Emacs prints the name.
+
+### Not followed, and why
+
+- A string that holds only ASCII has no multibyte flag: it counts as unibyte.
+  Emacs distinguishes them, so `(multibyte-string-p (string-to-multibyte "a"))`
+  is t there and nil here.
+- ISO-2022, Shift-JIS, Big5, the other East Asian systems and UTF-7 signal
+  `Coding system not supported`: they need charset.c's multi-byte maps. Detection
+  does not consider them.
+- Characters above `#x10FFFF` that are not raw bytes cannot be held.
+- The message of an uncaught error keeps its `error: ` prefix, and the backtrace
+  Emacs prints after it is not produced.

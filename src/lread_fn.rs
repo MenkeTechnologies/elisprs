@@ -16,6 +16,7 @@
 //! while building the object (a record, char-table or bool-vector of the
 //! wrong shape, an unknown character name) is the string reader's.
 
+use crate::chars;
 use crate::host::{call_function, with_host};
 use fusevm::Value;
 
@@ -65,7 +66,7 @@ struct Source {
 }
 
 fn to_char(c: i64) -> char {
-    char::from_u32(c as u32).unwrap_or('\u{fffd}')
+    chars::from_code(c as u32).unwrap_or('\u{fffd}')
 }
 
 fn is_space(c: i64) -> bool {
