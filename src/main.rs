@@ -97,16 +97,13 @@ fn run() -> ExitCode {
             eprintln!("elisp: -e requires an expression");
             return ExitCode::FAILURE;
         };
-        return match elisprs::eval_command_line(expr) {
+        match elisprs::eval_command_line(expr) {
             Ok(v) => {
                 println!("{}", elisprs::print(&v, true));
-                ExitCode::SUCCESS
+                elisprs::kill_emacs(0)
             }
-            Err(e) => {
-                eprintln!("error: {}", elisprs::format_error(&e));
-                ExitCode::FAILURE
-            }
-        };
+            Err(e) => uncaught(&e),
+        }
     }
 
     if let Some(file) = args.iter().find(|a| !a.starts_with('-')) {
@@ -121,13 +118,10 @@ fn run() -> ExitCode {
         } else {
             elisprs::EntryPoint::Load
         };
-        return match elisprs::eval_file_as(file, entry) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {}", elisprs::format_error(&e));
-                ExitCode::FAILURE
-            }
-        };
+        match elisprs::eval_file_as(file, entry) {
+            Ok(_) => elisprs::kill_emacs(0),
+            Err(e) => uncaught(&e),
+        }
     }
 
     // No flag, no file: launch the reedline REPL on an interactive terminal;
@@ -138,6 +132,13 @@ fn run() -> ExitCode {
     } else {
         repl_stdin()
     }
+}
+
+/// The end of a batch run an error stopped: the message, then `(kill-emacs -1)`
+/// as in keyboard.c's `cmd_error_internal`, whose exit status is 255.
+fn uncaught(e: &str) -> ! {
+    eprintln!("error: {}", elisprs::format_error(e));
+    elisprs::kill_emacs(elisprs::UNCAUGHT_ERROR_STATUS)
 }
 
 /// The `.el` file an introspection flag (`--dump-*` / `--disasm`) targets: the

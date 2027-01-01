@@ -41,7 +41,7 @@ use fusevm::VM;
 /// `(error "boom")` binary and a `(princ "")` binary were indistinguishable.
 ///
 /// The message and exit status match the interpreted driver's (`main.rs`:
-/// `eprintln!("error: {}", format_error(&e))` + `ExitCode::FAILURE`) so the two
+/// `error: MESSAGE` and [`crate::UNCAUGHT_ERROR_STATUS`]) so the two
 /// execution paths report an identical failure.
 ///
 /// Kept separate from `main` (rather than wrapping `fusevm_aot_run_embedded`
@@ -56,7 +56,7 @@ pub extern "C" fn elisprs_aot_finish(code: i64) -> i64 {
     let err = crate::host::with_host(|h| h.take_error());
     let Some(e) = err else { return code };
     eprintln!("error: {}", crate::format_error(&e));
-    1
+    i64::from(crate::UNCAUGHT_ERROR_STATUS)
 }
 
 /// Register the elisp subrs + extension handlers on the AOT VM. Required link

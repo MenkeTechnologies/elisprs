@@ -7822,7 +7822,7 @@ pub fn set_prelude_compiling(b: bool) {
 /// integer (the OS keeps its low 8 bits) and 0 otherwise. Nothing unwinds:
 /// `unwind-protect` cleanups and `condition-case` handlers do not run. Inside
 /// [`crate::embed::run_program`] the run ends instead of the process.
-fn kill_emacs(args: &[Value]) -> Result<Value, String> {
+pub(crate) fn kill_emacs(args: &[Value]) -> Result<Value, String> {
     for f in hook_functions("kill-emacs-hook")? {
         if let Err(e) = call_function(&f, &[]) {
             let report = with_host(|h| {

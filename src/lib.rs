@@ -453,11 +453,27 @@ pub fn print(v: &Value, readable: bool) -> String {
     host::with_host(|h| h.print(v, readable))
 }
 
+/// The exit status of a batch run an uncaught error ended.
+pub const UNCAUGHT_ERROR_STATUS: i32 = 255;
+
+/// End the process as `Fkill_emacs` does, `kill-emacs-hook` first.
+pub fn kill_emacs(code: i32) -> ! {
+    // A hook that calls `kill-emacs` itself ends the process there; an error in
+    // one is reported and the exit goes on.
+    let _ = host::kill_emacs(&[Value::Int(i64::from(code))]);
+    std::process::exit(code)
+}
+
 /// Render an internal error string as Emacs's `error-message-string` would: a
 /// condition like `void-variable: foo` becomes "Symbol's value as variable is
 /// void: foo". Falls back to the raw string if formatting fails.
 pub fn format_error(e: &str) -> String {
-    let obj = host::with_host(|h| h.make_error_object(e));
+    // The signaled object itself when it is still at hand: E is its printed
+    // form, which does not read back for every kind of data.
+    let obj = host::with_host(|h| {
+        h.take_pending_error(e)
+            .unwrap_or_else(|| h.make_error_object(e))
+    });
     let func = host::with_host(|h| h.intern("error-message-string"));
     match host::call_function(&func, &[obj]) {
         Ok(v) => {

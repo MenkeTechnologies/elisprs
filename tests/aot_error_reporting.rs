@@ -68,8 +68,8 @@ fn uncaught_error_leaves_fusevm_result_clean() {
 }
 
 /// The fix: `elisprs_aot_finish` turns that clean termination into a non-zero
-/// exit. Ground truth is the interpreted driver, which exits 1 on the same
-/// source (`main.rs`), so both execution paths agree.
+/// exit. The status is the 255 Emacs exits with, as the interpreted driver does
+/// on the same source (`main.rs`), so both execution paths agree.
 #[test]
 fn finish_reports_uncaught_error_as_failure() {
     for src in [
@@ -83,7 +83,7 @@ fn finish_reports_uncaught_error_as_failure() {
         run_via_aot_hook(src);
         assert_eq!(
             elisprs_aot_finish(0),
-            1,
+            255,
             "uncaught error in `{src}` must exit non-zero, not 0"
         );
     }
