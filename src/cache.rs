@@ -137,7 +137,11 @@ pub const SHARD_MAGIC: u32 = 0x454C_5350;
 /// expansion, so a later `cl-defmethod` on that struct was "Unknown specializer"
 /// on a warm run. `heap_tail` no longer marks symbols special for the same
 /// reason: each form replays its own.
-pub const SHARD_FORMAT_VERSION: u32 = 18;
+///
+/// v19: `SerObj::Obarray`. The prelude's abbrev tables are obarrays, and a v18
+/// image held a placeholder symbol for each, so on a warm run `emacs-lisp-mode`
+/// signaled `(wrong-type-argument obarrayp --unexpected-runtime-obj--)`.
+pub const SHARD_FORMAT_VERSION: u32 = 19;
 
 /// The cache schema key: elisprs version + a builtin/prelude fingerprint. A
 /// shard built under a different key is ignored (and overwritten on the next

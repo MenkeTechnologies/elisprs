@@ -143,6 +143,8 @@ pub enum SerObj {
     /// pre-`Str` image's string literals are transients the new build would not
     /// accept as objects.)
     Str(String),
+    /// A private obarray: its symbols by name. An abbrev table is one.
+    Obarray(Vec<(String, u32)>),
 }
 
 /// Extension-op IDs emitted by the compiler and dispatched here.
@@ -465,6 +467,19 @@ pub enum Obj {
 pub struct ObarrayData {
     pub symbols: HashMap<String, u32>,
     pub global: bool,
+}
+
+impl ObarrayData {
+    /// The symbols in the order they were created, which is that of their ids.
+    fn entries(&self) -> Vec<(String, u32)> {
+        let mut entries: Vec<_> = self
+            .symbols
+            .iter()
+            .map(|(n, &id)| (n.clone(), id))
+            .collect();
+        entries.sort_unstable_by_key(|&(_, id)| id);
+        entries
+    }
 }
 
 /// The mutable state of an Emacs marker. A marker points into a buffer at a
@@ -3804,8 +3819,9 @@ impl ElispHost {
                         CtAscii::Tree => None,
                     },
                 },
-                // Buffer/marker/obarray objects are runtime-only (created after
-                // prelude load) and never appear in a compiled/AOT heap image;
+                Obj::Obarray(d) if !d.global => SerObj::Obarray(d.entries()),
+                // Buffer/marker objects are runtime-only (created after prelude
+                // load) and never appear in a compiled/AOT heap image;
                 // emit a harmless placeholder so the match stays exhaustive.
                 Obj::Buffer(_)
                 | Obj::Marker(_)
@@ -4123,6 +4139,7 @@ impl ElispHost {
                 arglist: src.arglist.clone(),
                 src_body: src.body.clone(),
             },
+            Obj::Obarray(d) if !d.global => SerObj::Obarray(d.entries()),
             // Runtime-only objects (and subrs, which `install` recreates): a
             // placeholder keeps the arena indices aligned.
             Obj::Subr { .. }
@@ -4328,6 +4345,10 @@ impl ElispHost {
                 SerObj::Vector(v) => Obj::Vector(v),
                 SerObj::Record(v) => Obj::Record(v),
                 SerObj::BoolVector(v) => Obj::BoolVector(v),
+                SerObj::Obarray(symbols) => Obj::Obarray(ObarrayData {
+                    symbols: symbols.into_iter().collect(),
+                    global: false,
+                }),
                 SerObj::Str(s) => Obj::Str(Arc::new(s)),
                 SerObj::HashTable {
                     test,

@@ -19,7 +19,7 @@
 //!
 //! The image is the whole contract, so anything it drops is a silent wrong
 //! answer rather than an error. Two things it still drops, both deliberate:
-//! `Obj::Buffer` / `Obj::Marker` / `Obj::Obarray` become placeholder symbols
+//! `Obj::Buffer` / `Obj::Marker` become placeholder symbols
 //! (they are live runtime state, and the slot exists only to keep arena indices
 //! aligned), and a subr is re-created by `install` rather than carried. Closure
 //! *source* used to be dropped too — see `SerObj::Closure::arglist`.

@@ -579,3 +579,19 @@ fn warm_cache_keeps_default_directory_and_the_always_local_slots() {
     assert_eq!(cold, "t t t t\n", "cold run");
     assert_eq!(warm, cold, "a warm cache hit must behave like a cold run");
 }
+
+/// An abbrev table is an obarray, and the image must carry it: `emacs-lisp-mode`
+/// signaled `(wrong-type-argument obarrayp ...)` on a warm run.
+#[test]
+fn warm_cache_keeps_the_preludes_obarrays() {
+    let script = r#"
+(with-temp-buffer
+  (emacs-lisp-mode)
+  (insert "(defun f (x)\n(car x))")
+  (indent-region (point-min) (point-max))
+  (princ (format "%S %S" (buffer-string) (abbrev-table-p local-abbrev-table))))
+"#;
+    let (cold, warm) = run_cold_then_warm("obarrays", script);
+    assert_eq!(cold, "\"(defun f (x)\n  (car x))\" t", "cold run");
+    assert_eq!(warm, cold, "warm cache diverged from cold");
+}
